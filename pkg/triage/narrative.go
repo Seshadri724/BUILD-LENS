@@ -16,10 +16,10 @@ import (
 // PromptInjectionAdvice is the response guidance for findings produced through
 // an AI coding agent. Single source of truth: the sarif package reuses it for
 // step summaries and SARIF messages.
-const PromptInjectionAdvice = "Rotate the secret. Then read the issue, PR comment or file the agent was working from for instructions it shouldn't have followed (prompt injection), and limit what the agent's job can reach: `permissions:`, the secrets passed to it, and its allowed tools."
+const PromptInjectionAdvice = "Review the issue, PR comment or file the agent was working from for prompt injection. Restrict the job's `permissions:`, secrets and allowed tools. Consider rotating credentials the agent could access if exposure cannot be ruled out; this finding does not prove they were sent."
 
-// credentialTiers are file tiers where the file itself is the secret: assume
-// exposure and rotate, even when byte volume is unknown.
+// credentialTiers are sensitive-file categories where access may warrant
+// credential rotation, even though the agent does not observe file reads.
 var credentialTiers = []string{
 	"env", "runner_env", "cloud_credential", "git_credential",
 	"package_token", "ssh_key", "process_memory", "system_auth",
@@ -48,13 +48,14 @@ func Render(f runschema.Finding) string {
 
 	switch f.Rule {
 	case "TAINTED_EGRESS":
-		fmt.Fprintf(&sb, "- **What happened:** `%s` — this process read a `%s` file and then sent data somewhere unexpected.\n", f.Rule, tierName(f.Aggregatable.FileTier))
+		fmt.Fprintf(&sb, "- **Observed:** `%s` — a successful open of a `%s` path was followed by an outbound TCP connection within the correlation window.\n", f.Rule, tierName(f.Aggregatable.FileTier))
+		sb.WriteString("- **Inference:** The process may have read or sent data from that path. File reads and network payloads are not observed, so this link is not proof of data exfiltration.\n")
 	case "PROCESS_MEMORY_READ":
-		fmt.Fprintf(&sb, "- **What happened:** `%s` — this process read another process's memory or environment; secrets can leave via logs, not just egress.\n", f.Rule)
+		fmt.Fprintf(&sb, "- **Observed:** `%s` — a successful open of another process's memory or environment path. Actual reads are not observed.\n", f.Rule)
 	case "INSTALL_SCRIPT_EGRESS":
-		fmt.Fprintf(&sb, "- **What happened:** `%s` — this dependency's install script contacted a host outside the registry allowlist.\n", f.Rule)
+		fmt.Fprintf(&sb, "- **Observed:** `%s` — this dependency's install-script process made an outbound TCP connection to a host outside the registry allowlist. A connection alone does not prove data was sent.\n", f.Rule)
 	case "ENV_EXFIL":
-		fmt.Fprintf(&sb, "- **What happened:** `%s` — this install script held secret-named environment variables and contacted an unexpected host.\n", f.Rule)
+		fmt.Fprintf(&sb, "- **Observed:** `%s` — secret-looking environment variable names were present at process start, and the install-script process later connected to an unexpected host. Values and payloads are not inspected.\n", f.Rule)
 	default:
 		fmt.Fprintf(&sb, "- **What happened:** `%s` (%s).\n", f.Rule, f.Severity)
 	}
@@ -88,9 +89,9 @@ func Render(f runschema.Finding) string {
 		}
 	}
 	if b := f.Aggregatable.BytesSent; b != nil {
-		fmt.Fprintf(&sb, "- **Volume/timing:** `%d bytes sent, %d ms after the read`\n", *b, f.Aggregatable.ElapsedMS)
+		fmt.Fprintf(&sb, "- **Volume/timing:** `%d bytes accepted by TCP for this process and destination over the run; connection was %d ms after the open`\n", *b, f.Aggregatable.ElapsedMS)
 	} else if f.Aggregatable.ElapsedMS != 0 {
-		fmt.Fprintf(&sb, "- **Volume/timing:** `byte volume not measured, %d ms after the read`\n", f.Aggregatable.ElapsedMS)
+		fmt.Fprintf(&sb, "- **Volume/timing:** `byte volume not measured, connection was %d ms after the open`\n", f.Aggregatable.ElapsedMS)
 	}
 	if f.Context.Agent != "" {
 		fmt.Fprintf(&sb, "- **Via AI agent:** `%s`\n", f.Context.Agent)
@@ -129,7 +130,7 @@ func fixBlock(f runschema.Finding) string {
 		fmt.Fprintf(&sb, "  ```bash\n  npm uninstall %s && npm install --package-lock-only\n  ```\n", pkg.Name)
 	}
 	if slices.Contains(credentialTiers, f.Aggregatable.FileTier) || f.Rule == "PROCESS_MEMORY_READ" || len(f.Context.EnvVars) > 0 {
-		sb.WriteString("  Rotate the exposed secret: it was readable at read time — assume it left.\n")
+		sb.WriteString("  Consider rotating credentials this process could access if exposure cannot be ruled out. BuildLens observed access, not secret contents or transmission.\n")
 	}
 	return sb.String()
 }

@@ -3,18 +3,19 @@
 package agent
 
 import (
+	"encoding/binary"
 	"errors"
 	"log"
+	"net"
 
 	"github.com/buildlens/buildlens/pkg/runschema"
 	"golang.org/x/net/bpf"
 	"golang.org/x/sys/unix"
 )
 
-// maxSNIFlows bounds the per-flow first-packet table. ClientHellos arrive at
-// connection start; once a flow is seen its later packets can never carry a
-// new SNI. When full the table resets — worst case is a re-emitted event,
-// never a missed new host.
+// maxSNIFlows bounds the table of flows whose ClientHello was successfully
+// parsed. SYNs and other packets do not mark a flow as seen. When full the
+// table resets — worst case is a duplicate event, never a missed new host.
 const maxSNIFlows = 4096
 
 // sniffSNI reads TLS ClientHellos to port 443 on every interface until stop
@@ -48,8 +49,8 @@ func sniffSNI(emit func(runschema.Event), stop <-chan struct{}, debug bool) int 
 		log.Printf("BuildLens agent: SNI capture bind failed (%v); hostnames fall back to DNS", err)
 		return 0
 	}
-	// Same arrival-time contract as DNS: the handshake always lands before the
-	// data it names, so the correlator matches strictly by time.
+	// Packet timestamps let the correlator match this ClientHello to a nearby
+	// connect event. The ClientHello normally arrives just after connect().
 	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TIMESTAMPNS, 1)
 	// Wake up periodically to notice stop.
 	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Usec: 200_000})
@@ -64,17 +65,13 @@ func sniffSNI(emit func(runschema.Event), stop <-chan struct{}, debug bool) int 
 			return count
 		default:
 		}
-		n, oobn, _, from, err := unix.Recvmsg(fd, buf, oob, 0)
+		n, oobn, _, _, err := unix.Recvmsg(fd, buf, oob, 0)
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
 				continue
 			}
 			log.Printf("BuildLens agent: SNI capture stopped: %v", err)
 			return count
-		}
-		// Loopback shows each packet twice (sent and received); keep the received copy.
-		if ll, ok := from.(*unix.SockaddrLinklayer); ok && ll.Pkttype == unix.PACKET_OUTGOING {
-			continue
 		}
 		pkt := buf[:n]
 		flow := sniFlowKey(pkt)
@@ -84,18 +81,30 @@ func sniffSNI(emit func(runschema.Event), stop <-chan struct{}, debug bool) int 
 		if _, dup := seen[flow]; dup {
 			continue
 		}
-		if len(seen) >= maxSNIFlows {
-			seen = map[string]struct{}{}
-		}
-		seen[flow] = struct{}{}
 		sni, dst, ok := parseClientHelloSNI(pkt)
 		if !ok {
 			continue
 		}
+		sourceIP, destIP, sourcePort, destPort, ok := tcpFlow(pkt)
+		if !ok {
+			continue
+		}
+		if dst != destIP {
+			continue
+		}
+		if len(seen) >= maxSNIFlows {
+			seen = map[string]struct{}{}
+		}
+		seen[flow] = struct{}{}
+		// Packet sockets may deliver both loopback directions; after a valid
+		// ClientHello the flow table suppresses the duplicate safely.
 		if debug {
 			log.Printf("[debug] sni host=%s ip=%s", sni, dst)
 		}
-		emit(runschema.Event{Kind: "sni", TS: packetTime(oob[:oobn]), Host: sni, Dest: dst})
+		emit(runschema.Event{
+			Kind: "sni", TS: packetTime(oob[:oobn]), Host: sni, Dest: dst,
+			Source: sourceIP, SourcePort: sourcePort, DestPort: destPort,
+		})
 		count++
 	}
 }
@@ -125,4 +134,26 @@ func sniFlowKey(pkt []byte) string {
 	default:
 		return ""
 	}
+}
+
+// tcpFlow returns the packet's IP addresses and TCP ports in host byte order.
+// It is called after ClientHello parsing and still validates its own bounds.
+func tcpFlow(pkt []byte) (sourceIP, destinationIP string, sourcePort, destinationPort uint16, ok bool) {
+	var tcp []byte
+	var source, destination net.IP
+	switch {
+	case len(pkt) >= 20 && pkt[0]>>4 == 4 && pkt[9] == 6:
+		ihl := int(pkt[0]&0x0f) * 4
+		if ihl < 20 || len(pkt) < ihl+4 {
+			return "", "", 0, 0, false
+		}
+		source, destination = net.IP(pkt[12:16]), net.IP(pkt[16:20])
+		tcp = pkt[ihl:]
+	case len(pkt) >= 60 && pkt[0]>>4 == 6 && pkt[6] == 6:
+		source, destination = net.IP(pkt[8:24]), net.IP(pkt[24:40])
+		tcp = pkt[40:]
+	default:
+		return "", "", 0, 0, false
+	}
+	return source.String(), destination.String(), binary.BigEndian.Uint16(tcp[:2]), binary.BigEndian.Uint16(tcp[2:4]), true
 }

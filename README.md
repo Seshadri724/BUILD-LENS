@@ -4,7 +4,7 @@
 
 BuildLens runs as the first step of a build job, attaches eBPF probes to the runner kernel, and answers one question for every run:
 
-> Which process, spawned by which dependency, read which sensitive file — and then sent how many bytes to where?
+> Which process accessed a sensitive-looking path, what network activity followed, and which dependency may own that process?
 
 No TLS interception. No proxy. No build modification.
 
@@ -22,21 +22,20 @@ BuildLens watches runtime behavior.
 
 ```mermaid
 graph LR
-    A["Malicious postinstall<br/>reads .env"] -->|"openat (successful)"| K["eBPF probes"]
-    A -->|"tcp_v4/v6_connect + tcp_sendmsg"| K
-    K --> C["Taint correlator<br/>read → send within window"]
-    C --> F["Finding:<br/>TAINTED_EGRESS critical"]
-    F --> G["PR check + SARIF<br/>+ signed run manifest"]
-    F -.->|"enforce mode"| B["cgroup/connect<br/>blocks the egress"]
+    A["Dependency process"] -->|"successful openat"| K["eBPF probes"]
+    A -->|"TCP connect + send counters"| K
+    K --> C["Correlator<br/>open → connection in time window"]
+    C --> F["Finding:<br/>correlated evidence"]
+    F --> G["Job summary + JSON<br/>optional SARIF upload"]
 ```
 
-Kernel probes capture process execs, successful opens of sensitive files (including `.git/config` and other processes' `/proc/<pid>/mem` and `/environ`), outbound TCP connects (IPv4 and IPv6), and bytes sent per process and destination. A DNS listener in the agent maps destination IPs back to the hostnames that were looked up. A userspace correlator builds a taint graph — *this process opened a credential, this same process then sent 1.2 KB to that IP* — and scores the result.
+Kernel probes capture process execs, successful `openat` opens of selected sensitive-looking paths (including `.git/config` and other processes' `/proc/<pid>/mem` and `/environ`), outbound TCP connects (IPv4 and IPv6), and TCP bytes accepted by the kernel per process and destination. DNS responses and visible TLS SNI can map destination IPs to hostnames. A userspace correlator links process ancestry and timing — *a process opened a credential-looking path, then its process lineage connected to a destination* — and scores the evidence. It does not observe file reads or network payloads, so it cannot prove the file contents were transmitted.
 
-**What the probes do *not* do yet:** hostnames come from plain UDP DNS and from TLS SNIs observed on live handshakes (SNI names its own connection, so it wins over DNS and covers DoH/DoT lookups whenever the handshake is seen); hardcoded IPs, lookups cached before the agent started, and resumed sessions without a ClientHello stay as IPs. A successful `open` is evidence of access, not proof the bytes were read; only `openat` is hooked (not `open`/`openat2`), and UDP egress is not observed. "Bytes sent" is what the kernel accepted from that process for that destination over the whole run, not proof those bytes were the file contents. Findings are annotations on the run and the job summary; add the SARIF upload step below to also see them in GitHub code scanning and on PRs. "Bytes sent" is what the kernel accepted from that process for that destination over the whole run, not proof those bytes were the file contents. Findings are annotations on the run and the job summary; add the SARIF upload step below to also see them in GitHub code scanning and on PRs.
+**What the probes do *not* do yet:** hostnames come from plain UDP DNS and from TLS SNI observed on live handshakes. SNI is matched to a nearby connect event using the TCP flow’s source and destination IP addresses and ports; if a reused flow tuple has conflicting names in the matching window, BuildLens leaves the destination as an IP rather than guessing. Hardcoded IPs, lookups cached before the agent started, and resumed sessions without a ClientHello may also stay as IPs. A successful `open` is evidence of access, not proof the bytes were read; only `openat` is hooked (not `open`/`openat2`), and UDP egress is not observed. "Bytes sent" is what the kernel accepted from that process for that destination over the whole run, not proof those bytes were the file contents. Findings are annotations on the run and the job summary; add the SARIF upload step below to also see them in GitHub code scanning and on PRs.
 
-**AI coding agents in CI.** When Claude Code, Codex, Gemini CLI, the Copilot CLI or Cursor's agent runs in the job, BuildLens labels everything it starts. The job summary gets an activity report even on a clean run: the commands the agent ran (secret-looking strings masked), the secret files it opened and the hosts it contacted. If the agent reads a secret and then anything in its process tree sends data somewhere other than its model API, that's a `TAINTED_EGRESS` finding tagged with the agent: the shape of a prompt-injection exfiltration. Pushing with `git` to `github.com` is allowed, since it shows in the diff; `api.github.com` is not, since a comment or gist can carry the secret out. Dependencies the agent installs are still blamed on the dependency, not the agent.
+**AI coding agents in CI.** When a recognized coding agent runs in the job, BuildLens labels its process tree and can report commands, sensitive-looking paths opened, and observed hosts. A correlated open and later connection is a signal to investigate, not proof of prompt injection or data transmission. Model-host exceptions and agent recognition are heuristic; review the evidence before acting.
 
-**We never read file contents or network payloads.** Only paths, sizes, hashes, destinations, and byte counts leave the runner. That constraint is permanent — it is what makes the tool deployable without a MITM CA in every language runtime's trust store.
+**BuildLens does not persist file contents or network payloads.** The Linux agent reads `/proc/<pid>/environ` to extract sensitive-looking variable names; it records names, not values. Local event and manifest files can include process metadata such as command lines, working directories, paths, destinations, and byte counts. SARIF upload is opt-in and includes finding context such as paths and destinations. Review those artifacts before sharing them.
 
 ---
 
@@ -47,7 +46,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: Seshadri724/BUILD-LENS@v0.2.0   # first step, before your build
+      - uses: Seshadri724/BUILD-LENS@v0.2.3   # first step, before your build
       - uses: actions/checkout@v5
       - run: npm ci && npm test
 ```
@@ -62,7 +61,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: Seshadri724/BUILD-LENS@v0.2.0
+      - uses: Seshadri724/BUILD-LENS@v0.2.3
         with:
           upload-sarif: true
       - uses: actions/checkout@v5
@@ -110,6 +109,7 @@ To score a recorded event file locally without a kernel, see [quickstart.md](qui
 | Document | What it covers |
 |---|---|
 | [quickstart.md](quickstart.md) | Score events locally and via the GitHub Action (current ship path) |
+| [BETA.md](BETA.md) | Supported pilot scope, evidence limits, and data handling |
 | [NEXT_STEPS.md](NEXT_STEPS.md) | What to do this week vs the engineering queue |
 | [PRD.md](PRD.md) | Problem, goals, non-goals, personas, competitive positioning, requirements, user stories with acceptance criteria, risks |
 | [STRATEGY.md](STRATEGY.md) | Why this is a company rather than a tool: the cross-fleet behavioral corpus, where AI earns its place and where it doesn't, market expansion, business model |
@@ -127,7 +127,7 @@ Read them in that order. PRD defines what and why, STRATEGY defines why it compo
 
 **Phase 0 mechanism: pass (CP-0.1, CP-0.2).** eBPF loads on GitHub-hosted `ubuntu-22.04` / `24.04`. Overhead of the *exec-only* attach-once probe was ~0% on a tiny `npm ci` — re-measure once the full probe set exists. **CP-0.3 (vs Harden-Runner) is still a human judgment call.**
 
-**Phase 1 — working agent, narrow probe set.** `bl-agent record` runs as the Action's `main`/`post` and captures exec, successful sensitive-file opens, IPv4/IPv6 TCP connects, and per-destination bytes sent. `bl-agent score` produces a versioned manifest + SARIF (`TAINTED_EGRESS`, `PROCESS_MEMORY_READ`, `INSTALL_SCRIPT_EGRESS`, `ENV_EXFIL`; fail-open, replay-stable) with ancestor-process taint and npm package attribution from the lockfile. CI verifies this end to end against a synthetic exfiltrating `postinstall`, including `bytes_sent > 0`, a `.git/config` token read, another process's `/proc/<pid>/environ`, and a hostname resolved through live DNS. An audit-only cgroup hook (`record -enforce audit`) logs would-block egress but always allows; deny verdicts are Phase 2. Not built: pip attribution.
+**Current release v0.2.3 passed the Linux live-capture and Action-integration workflow.** That workflow exercises controlled workloads and validates event capture, npm attribution, findings, and SARIF output. A successful open event is not proof of a file read; measured TCP bytes are not proof that file contents were sent. The audit-only cgroup hook logs would-block observations but always allows. Not built: deny-mode enforcement or pip attribution.
 
 ---
 
@@ -137,7 +137,7 @@ Read them in that order. PRD defines what and why, STRATEGY defines why it compo
 - Not a TLS-decrypting proxy — architecturally, permanently
 - Not an SBOM generator
 - Not a general-purpose runtime security platform for production workloads
-- Not a build sandbox — we observe, and optionally block egress; we do not jail syscalls
+- Not a build sandbox — we observe network activity; we do not jail syscalls or block egress
 
 Full list with the triggers that would change each: [PRD.md §8](PRD.md#8-out-of-scope-for-v1--with-the-trigger-that-would-change-that).
 
@@ -151,14 +151,14 @@ A security product that overstates coverage is a liability. Known gaps, document
 - **Linux only.** eBPF has no Windows or macOS equivalent we can ship at this cost. Windows and macOS runners are unmonitored.
 - **Kernel 5.8+ with BTF required.** Older kernels fail open — visibly, with a clear message, but they are unmonitored.
 - **Secrets in environment variables.** Values never leave the runner — but at every `exec` the agent records which secret-*named* variables (`*_TOKEN`, `*_SECRET`, …) the process holds. A dependency's install script holding such variables that then calls an unknown host raises `ENV_EXFIL` (high) naming the variables; other install-script egress is still `INSTALL_SCRIPT_EGRESS`, and file-backed runner env files taint as `runner_env`. First-party steps (deploys) holding secrets are deliberately not flagged — a deploy and an exfil look identical without baselines, which arrive in Phase 2. Packages that download binaries from other hosts (e.g. Puppeteer, Cypress) will trip it; add them via the `allow-hosts` input.
-- **AI agents are recognized by process name and command line.** Claude Code's path is tested with a simulated agent in CI, not a real session; the Copilot coding agent is matched by its CLI package name and hasn't been seen on a live run. An agent that reads a secret and then opens a PR with `gh` will be flagged.
+- **AI agents are recognized heuristically by process name and command line.** CI includes a simulated Claude Code process, not a real coding-agent session. An agent process tree that opens a sensitive-looking path and later connects to an unexpected destination may be flagged; this correlation does not prove secret transmission.
 - **Attribution confidence varies.** When we cannot determine which package spawned a process, we say `unknown` rather than guessing. Naming the wrong package as malicious is worse than naming none.
 
 ---
 
 ## Validation
 
-Detection claims are meaningless without a fixed test set. `testdata/corpus/` holds 20 malicious samples (recreated from public incidents plus evasion variants) and 50 clean builds across six ecosystems. Every release gates on **≥95% detection, ≤1% false positives**, and the current numbers are published in this README once Phase 1 completes. If we cannot hit them, we publish what we do hit.
+The current correlator regression suite contains 29 JSONL event fixtures: 18 classified as malicious and 11 as clean. They test replay/scoring behavior, not live builds across customers or six ecosystems, and their pass rate is not a real-world accuracy estimate. The live GitHub Actions workflow also exercises controlled Linux capture and Action integration. Detection and false-positive rates still need measurement on a representative, independently reviewed workload set before making accuracy claims.
 
 ---
 
@@ -166,7 +166,7 @@ Detection claims are meaningless without a fixed test set. `testdata/corpus/` ho
 
 [StepSecurity Harden-Runner](https://github.com/step-security/harden-runner) is an established product doing eBPF egress monitoring for GitHub Actions, with a generous free tier. It is the direct competitor and it is good.
 
-The difference: Harden-Runner tells you a build contacted an unknown host. BuildLens tells you which npm package read your `.env` thirty milliseconds before it did. File→process→dependency lineage is the wedge — and checkpoint **CP-0.3** requires proving that difference is visible in the first run, before any production code gets written.
+BuildLens' candidate wedge is dependency attribution alongside sensitive-path and network observations. The controlled v0.2.3 workflow demonstrates that path in a synthetic scenario; it does not yet prove better investigation outcomes than Harden-Runner on real builds. That comparison is still an open validation task.
 
 ---
 

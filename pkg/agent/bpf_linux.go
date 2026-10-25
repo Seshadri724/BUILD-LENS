@@ -17,7 +17,9 @@ type rawEvent struct {
 	Comm   [16]byte
 	Path   [128]byte
 	Daddr  [16]byte
+	Saddr  [16]byte
 	Dport  [2]byte
+	Sport  [2]byte
 	Family uint8
 }
 

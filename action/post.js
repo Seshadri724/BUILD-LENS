@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFileSync, execSync } = require('child_process');
 
 function getState(key) {
   return process.env[`STATE_${key}`] || '';
@@ -18,6 +18,25 @@ function appendStepSummary(markdown) {
   if (summaryPath) {
     fs.appendFileSync(summaryPath, markdown);
   }
+}
+
+function writeDegraded(manifestOut, reason) {
+  const manifest = {
+    schema_version: '1',
+    ruleset_version: '1.3.0',
+    status: 'degraded',
+    agent_health: { degraded: true, degraded_reason: reason },
+    findings: [],
+  };
+  fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n');
+  setOutput('manifest', manifestOut);
+  setOutput('status', 'degraded');
+  setOutput('findings_count', '0');
+  appendStepSummary(
+    `### ⚠️ BuildLens Runtime: DEGRADED\n\n` +
+    "**Reason:** `" + reason + "`\n\n" +
+    `> BuildLens could not produce a complete scored result. The build continued, but this run must not be treated as clean.\n`
+  );
 }
 
 function post() {
@@ -44,14 +63,18 @@ function post() {
   // entire process group first is unsafe on hosted runners: depending on how
   // sudo/detached process groups are created, the group can include the step
   // shell and terminate this post action with exit code 130.
-  if (agentPid) {
+  const validAgentPid = /^\d+$/.test(agentPid) && Number(agentPid) > 0;
+  if (agentPid && !validAgentPid) {
+    console.log('::warning::BuildLens agent state contained an invalid PID; skipping shutdown signal.');
+  }
+  if (validAgentPid) {
     console.log(`Stopping BuildLens agent (PID ${agentPid})...`);
     try {
-      execSync(`sudo -n kill -SIGINT -- ${agentPid}`, { stdio: 'ignore' });
+      execFileSync('sudo', ['-n', 'kill', '-SIGINT', '--', agentPid], { stdio: 'ignore' });
     } catch (e) {
       // The process may already have exited; continue to collect its output.
       try {
-        execSync(`kill -SIGINT -- ${agentPid}`, { stdio: 'ignore' });
+        execFileSync('kill', ['-SIGINT', '--', agentPid], { stdio: 'ignore' });
       } catch (_) {}
     }
 
@@ -74,7 +97,7 @@ function post() {
       if (!fs.existsSync(donePath)) {
         console.log(`Agent did not write ${donePath}; terminating stale agent ${agentPid}.`);
         try {
-          execSync(`sudo -n kill -TERM -- ${agentPid}`, { stdio: 'ignore' });
+          execFileSync('sudo', ['-n', 'kill', '-TERM', '--', agentPid], { stdio: 'ignore' });
         } catch (_) {}
       }
     }
@@ -83,52 +106,14 @@ function post() {
   // If failed open during initialization
   if (failOpen === 'true') {
     console.log(`BuildLens operated in fail-open mode: ${failReason}`);
-    const degradedManifest = {
-      schema_version: '1',
-      ruleset_version: '1.3.0',
-      status: 'degraded',
-      agent_health: {
-        degraded: true,
-        degraded_reason: failReason || 'unsupported_environment',
-      },
-      findings: [],
-    };
-    fs.writeFileSync(manifestOut, JSON.stringify(degradedManifest, null, 2) + '\n');
-    setOutput('manifest', manifestOut);
-    setOutput('status', 'degraded');
-    setOutput('findings_count', '0');
-
-    appendStepSummary(
-      `### ⚠️ BuildLens Runtime: DEGRADED\n\n` +
-      `**Reason:** \`${failReason || 'unsupported_environment'}\`\n\n` +
-      `> BuildLens operated in fail-open mode. Your build completed normally, but runtime event observation was bypassed.\n`
-    );
+    writeDegraded(manifestOut, failReason || 'unsupported_environment');
     return;
   }
 
   // Missing stats must cause degradation; an unmonitored or dropped stream must not report clean
   if (!statsPath || !fs.existsSync(statsPath)) {
     console.log('::warning::BuildLens agent stats file missing; marking run degraded');
-    const degradedManifest = {
-      schema_version: '1',
-      ruleset_version: '1.3.0',
-      status: 'degraded',
-      agent_health: {
-        degraded: true,
-        degraded_reason: 'agent_stats_missing: stats file not written by agent',
-      },
-      findings: [],
-    };
-    fs.writeFileSync(manifestOut, JSON.stringify(degradedManifest, null, 2) + '\n');
-    setOutput('manifest', manifestOut);
-    setOutput('status', 'degraded');
-    setOutput('findings_count', '0');
-
-    appendStepSummary(
-      `### ⚠️ BuildLens Runtime: DEGRADED\n\n` +
-      `**Reason:** \`agent_stats_missing: stats file not written by agent\`\n\n` +
-      `> BuildLens operated in fail-open mode. Runtime event observation was incomplete.\n`
-    );
+    writeDegraded(manifestOut, 'agent_stats_missing: stats file not written by agent');
     return;
   }
 
@@ -144,8 +129,10 @@ function post() {
   let manifest = null;
   try {
     const allowHosts = (process.env['INPUT_ALLOW-HOSTS'] || '').replace(/"/g, '');
-    const scoreCmd = `"${scoreBin}" score -in "${eventsPath}" -stats "${statsPath}" -out "${manifestOut}" -sarif "${sarifOut}" -lockfile "${lockfilePath}" -allow-hosts "${allowHosts}"`;
-    execSync(scoreCmd, { stdio: 'inherit' });
+    execFileSync(scoreBin, [
+      'score', '-in', eventsPath, '-stats', statsPath, '-out', manifestOut,
+      '-sarif', sarifOut, '-lockfile', lockfilePath, '-allow-hosts', allowHosts,
+    ], { stdio: 'inherit' });
 
     if (fs.existsSync(manifestOut)) {
       manifest = JSON.parse(fs.readFileSync(manifestOut, 'utf8'));
@@ -156,6 +143,8 @@ function post() {
     }
   } catch (err) {
     console.log(`::warning::Scoring encountered an error: ${err.message}`);
+    writeDegraded(manifestOut, `score_failed: ${err.message}`);
+    return;
   }
 
   // Audit mode appends this run's egress observations (host, package, counts
@@ -168,7 +157,10 @@ function post() {
       const ledgerDir = path.join(workspace, '.buildlens');
       fs.mkdirSync(ledgerDir, { recursive: true });
       const tmpObs = path.join(runDir, 'observed.jsonl');
-      execSync(`"${scoreBin}" policy -in "${eventsPath}" -format jsonl -out "${tmpObs}" -lockfile "${lockfilePath}"`, { stdio: 'ignore' });
+      execFileSync(scoreBin, [
+        'policy', '-in', eventsPath, '-format', 'jsonl', '-out', tmpObs,
+        '-lockfile', lockfilePath,
+      ], { stdio: 'ignore' });
       const lines = fs.existsSync(tmpObs) ? fs.readFileSync(tmpObs, 'utf8') : '';
       if (lines.trim()) {
         fs.appendFileSync(path.join(ledgerDir, 'observed.jsonl'), lines);

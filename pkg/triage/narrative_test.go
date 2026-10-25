@@ -42,8 +42,9 @@ func TestRenderTaintedEgress(t *testing.T) {
 	out := triage.Render(taintedFinding())
 	for _, want := range []string{
 		"TAINTED_EGRESS", "env-grabber@9.9.9", "npm uninstall env-grabber",
-		"760", "45 ms", "abc123fp", "runner_env", "add_env_b4a5520c",
-		"/repo/node_modules/env-grabber", "Rotate the exposed secret",
+		"760 bytes accepted by TCP", "45 ms after the open", "abc123fp", "runner_env", "add_env_b4a5520c",
+		"/repo/node_modules/env-grabber", "successful open", "not proof of data exfiltration",
+		"Consider rotating credentials",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("narrative missing %q:\n%s", want, out)
@@ -83,7 +84,7 @@ func TestRenderInstallScriptEgress(t *testing.T) {
 		}
 	}
 	// No credential tier involved: no rotate note.
-	if strings.Contains(out, "Rotate the exposed secret") {
+	if strings.Contains(out, "Consider rotating credentials") {
 		t.Errorf("unexpected rotate note without credential tier:\n%s", out)
 	}
 }
@@ -129,7 +130,7 @@ func TestRenderEnvExfil(t *testing.T) {
 		},
 	}
 	out := triage.Render(f)
-	for _, want := range []string{"ENV_EXFIL", "AWS_SECRET_ACCESS_KEY", "npm uninstall grabber", "Rotate the exposed secret"} {
+	for _, want := range []string{"ENV_EXFIL", "AWS_SECRET_ACCESS_KEY", "npm uninstall grabber", "Consider rotating credentials", "Values and payloads are not inspected"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("narrative missing %q:\n%s", want, out)
 		}

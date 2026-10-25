@@ -304,8 +304,8 @@ func TestSNIBeatsStaleDNS(t *testing.T) {
 		// A stale/shared DNS answer names the IP first...
 		{Kind: "dns", TS: 1002000000, Host: "stale-cdn.example", Dest: "203.0.113.80"},
 		// ...but the handshake on the actual connection says otherwise.
-		{Kind: "sni", TS: 1009000000, Host: "real.doh-shim.example", Dest: "203.0.113.80"},
-		{Kind: "connect", TS: 1010000000, PID: 300, PPID: 1, Comm: "node", Dest: "203.0.113.80:443"},
+		{Kind: "sni", TS: 1009000000, Host: "real.doh-shim.example", Source: "192.0.2.10", Dest: "203.0.113.80", SourcePort: 40000, DestPort: 443},
+		{Kind: "connect", TS: 1010000000, PID: 300, PPID: 1, Comm: "node", Source: "192.0.2.10", Dest: "203.0.113.80:443", SourcePort: 40000, DestPort: 443},
 	}
 	m := correlate.Score(base)
 	if len(m.Findings) != 1 {

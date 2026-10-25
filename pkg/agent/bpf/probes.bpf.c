@@ -27,7 +27,9 @@ struct event {
 	char  comm[TASK_COMM_LEN];
 	char  path[MAX_PATH_LEN]; // EVT_OPEN only
 	__u8  daddr[16];          // EVT_CONNECT only, raw network-order octets (IPv4 uses first 4)
+	__u8  saddr[16];          // EVT_CONNECT only, local address (IPv4 uses first 4)
 	__u8  dport[2];           // EVT_CONNECT only, raw network-order bytes
+	__u8  sport[2];           // EVT_CONNECT only, source port in network byte order
 	__u8  family;             // EVT_CONNECT only, AF_INET or AF_INET6
 } __attribute__((packed));
 
@@ -266,6 +268,13 @@ static __always_inline int connect_return(int ret)
 
 	fill_common(e, EVT_CONNECT);
 	e->family = read_dest(sk, e->daddr, e->dport);
+	if (e->family == AF_INET6)
+		BPF_CORE_READ_INTO((struct in6_addr *)e->saddr, sk, __sk_common.skc_v6_rcv_saddr);
+	else
+		BPF_CORE_READ_INTO((__u32 *)e->saddr, sk, __sk_common.skc_rcv_saddr);
+	__u16 sport = BPF_CORE_READ(sk, __sk_common.skc_num);
+	e->sport[0] = sport >> 8;
+	e->sport[1] = sport & 0xff;
 	bpf_ringbuf_submit(e, 0);
 	return 0;
 }

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/buildlens/buildlens/pkg/attribution"
@@ -24,6 +25,7 @@ const (
 	ruleInstallScriptEgress = "INSTALL_SCRIPT_EGRESS"
 	ruleEnvExfil            = "ENV_EXFIL"
 	defaultTaintWindow      = 60 * 1e9 // 60 seconds in nanoseconds
+	sniCorrelationWindow    = 5 * 1e9  // SNI is observed just after TCP connect
 )
 
 type ScoreOptions struct {
@@ -82,7 +84,10 @@ func ScoreWithOptions(events []runschema.Event, opts ScoreOptions) runschema.Man
 			continue
 		}
 		if e.Kind == "sni" {
-			sniLookups[e.Dest] = append(sniLookups[e.Dest], e)
+			key := tcpFlowKey(e.Source, e.Dest, e.SourcePort, e.DestPort)
+			if key != "" {
+				sniLookups[key] = append(sniLookups[key], e)
+			}
 			continue
 		}
 		if e.Kind == "send" {
@@ -279,13 +284,14 @@ func ScoreWithOptions(events []runschema.Event, opts ScoreOptions) runschema.Man
 
 		case "connect":
 			ip := destHost(e.Dest)
-			// SNI is authoritative — it names the host on this actual
-			// connection, so it wins over DNS (stale entries, shared CDN IPs).
-			// DNS covers what SNI cannot: plaintext, resumed sessions, and
-			// handshakes the sniffer missed.
+			// SNI is preferred when an unambiguous handshake is observed near
+			// this connect event. DNS covers plaintext and missed handshakes.
 			dHost := ip
-			if h := resolvedHost(sniLookups[ip], e.TS); h != "" {
-				dHost = h
+			sniKey := tcpFlowKey(e.Source, ip, e.SourcePort, e.DestPort)
+			if h, found, ambiguous := resolvedSNIHost(sniLookups[sniKey], e.TS); found {
+				if !ambiguous {
+					dHost = h
+				}
 			} else if h := resolvedHost(lookups[ip], e.TS); h != "" {
 				dHost = h
 			}
@@ -427,6 +433,13 @@ func ScoreWithOptions(events []runschema.Event, opts ScoreOptions) runschema.Man
 
 func flowKey(pid uint32, dest string) string {
 	return fmt.Sprintf("%d|%s", pid, dest)
+}
+
+func tcpFlowKey(sourceIP, destIP string, sourcePort, destinationPort uint16) string {
+	if sourceIP == "" || destIP == "" || sourcePort == 0 || destinationPort == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s|%s|%d|%d", sourceIP, destIP, sourcePort, destinationPort)
 }
 
 func computeFingerprint(rule, tier, host, pkg string) string {
@@ -605,6 +618,33 @@ func resolvedHost(lookups []runschema.Event, ts int64) string {
 	return host
 }
 
+// resolvedSNIHost accepts a ClientHello observed shortly before or after the
+// connect event. Packet capture sees the TLS handshake after TCP connect();
+// the exact 5-tuple plus a short time window avoids assigning one connection's
+// SNI to another connection sharing a CDN address. Reused tuples with
+// conflicting names are treated as ambiguous.
+func resolvedSNIHost(events []runschema.Event, ts int64) (host string, found, ambiguous bool) {
+	var candidate string
+	for _, e := range events {
+		delta := e.TS - ts
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta > sniCorrelationWindow {
+			continue
+		}
+		found = true
+		if candidate == "" {
+			candidate = e.Host
+			continue
+		}
+		if e.Host != candidate {
+			return "", true, true
+		}
+	}
+	return candidate, found, false
+}
+
 func destHost(dest string) string {
 	if host, _, err := net.SplitHostPort(dest); err == nil {
 		return host
@@ -656,6 +696,19 @@ func LoadJSONL(r io.Reader) ([]runschema.Event, error) {
 		}
 		if dest, ok := rec["dest"].(string); ok {
 			ev.Dest = dest
+		}
+		if source, ok := rec["source"].(string); ok {
+			ev.Source = source
+		}
+		if port, ok := rec["source_port"].(float64); ok && port >= 0 && port <= 65535 {
+			ev.SourcePort = uint16(port)
+		}
+		if port, ok := rec["dest_port"].(float64); ok && port >= 0 && port <= 65535 {
+			ev.DestPort = uint16(port)
+		} else if _, port, err := net.SplitHostPort(ev.Dest); err == nil {
+			if n, err := strconv.ParseUint(port, 10, 16); err == nil {
+				ev.DestPort = uint16(n)
+			}
 		}
 		if host, ok := rec["host"].(string); ok {
 			ev.Host = host

@@ -155,7 +155,10 @@ func observeEvents(events []eventLite, lockfile string, runIdx int, merge map[re
 			continue
 		}
 		if e.kind == "sni" {
-			sniLookups[e.dest] = append(sniLookups[e.dest], dnsLite{ts: e.ts, host: e.host})
+			key := tcpFlowKey(e.source, e.dest, e.sport, e.dport)
+			if key != "" {
+				sniLookups[key] = append(sniLookups[key], dnsLite{ts: e.ts, host: e.host})
+			}
 			continue
 		}
 		p, ok := procs[e.pid]
@@ -195,9 +198,13 @@ func observeEvents(events []eventLite, lockfile string, runIdx int, merge map[re
 			continue
 		}
 		dhost := ip
-		// SNI names its own connection; DNS is the fallback. Mirrors scoring.
-		if h := resolveHost(sniLookups[ip], e.ts); h != "" {
-			dhost = h
+		// Prefer an unambiguous nearby SNI event; use DNS only if no SNI was
+		// observed. Conflicting SNI names on a reused flow tuple remain an IP.
+		sniKey := tcpFlowKey(e.source, ip, e.sport, destPort(e.dest))
+		if h, found, ambiguous := resolveSNIHost(sniLookups[sniKey], e.ts); found {
+			if !ambiguous {
+				dhost = h
+			}
 		} else if h := resolveHost(lookups[ip], e.ts); h != "" {
 			dhost = h
 		}
@@ -266,7 +273,13 @@ func MarshalYAMLPolicy(records []Record, st Stats) ([]byte, error) {
 				pkgs = append(pkgs, d)
 			}
 			connects += r.Connects
-			runs += r.Runs
+			// Records retain counts per package, not run identities. Summing
+			// them double-counts runs where multiple packages contact this
+			// host. The maximum is a conservative lower bound until the ledger
+			// format carries distinct run IDs.
+			if r.Runs > runs {
+				runs = r.Runs
+			}
 		}
 		slices.Sort(pkgs)
 		life := rs[0].Lifecycle
@@ -285,8 +298,10 @@ func MarshalYAMLPolicy(records []Record, st Stats) ([]byte, error) {
 		return nil, err
 	}
 	header := "# BuildLens observed-egress policy — AUDIT mode output.\n" +
-		"# Every entry below was OBSERVED, not approved. Review it, remove what you\n" +
-		"# don't recognize, commit as .buildlens/policy.yml. Block-mode enforcement\n" +
+		"# Every entry below was OBSERVED, not approved. Review it, remove what you don't\n" +
+		"# recognize, then commit as .buildlens/policy.yml. The per-host runs value is a\n" +
+		"# lower bound because the ledger does not preserve shared run identities.\n" +
+		"# Block-mode enforcement\n" +
 		"# (Phase 2) will treat this file as its allowlist.\n"
 	return append([]byte(header), body...), nil
 }
@@ -333,16 +348,19 @@ func parentDir(path string) string {
 // --- input helpers (kept local so policy never depends on kernel code) ---
 
 type eventLite struct {
-	kind, comm, cmdline, cwd, path, dest, host string
-	ts                                         int64
-	pid, ppid                                  uint32
-	bytes                                      uint64
+	kind, comm, cmdline, cwd, path, source, dest, host string
+	ts                                                 int64
+	pid, ppid                                          uint32
+	sport, dport                                       uint16
+	bytes                                              uint64
 }
 
 type dnsLite struct {
 	ts   int64
 	host string
 }
+
+const sniCorrelationWindow = int64(5e9) // ClientHello is observed just after connect()
 
 func readLines(path string) ([]string, error) {
 	b, err := os.ReadFile(path)
@@ -397,8 +415,9 @@ func parseEvents(lines []string) ([]eventLite, error) {
 	for _, e := range evs {
 		out = append(out, eventLite{
 			kind: e.Kind, comm: e.Comm, cmdline: e.Cmdline, cwd: e.Cwd,
-			path: e.Path, dest: e.Dest, host: e.Host,
-			ts: e.TS, pid: e.PID, ppid: e.PPID, bytes: e.BytesSent,
+			path: e.Path, source: e.Source, dest: e.Dest, host: e.Host,
+			ts: e.TS, pid: e.PID, ppid: e.PPID,
+			sport: e.SourcePort, dport: max(e.DestPort, destPort(e.Dest)), bytes: e.BytesSent,
 		})
 	}
 	slices.SortFunc(out, func(a, b eventLite) int {
@@ -430,11 +449,52 @@ func resolveHost(lookups []dnsLite, ts int64) string {
 	return host
 }
 
+func resolveSNIHost(events []dnsLite, ts int64) (host string, found, ambiguous bool) {
+	var candidate string
+	for _, e := range events {
+		delta := e.ts - ts
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta > sniCorrelationWindow {
+			continue
+		}
+		found = true
+		if candidate == "" {
+			candidate = e.host
+		} else if candidate != e.host {
+			// A reused flow tuple may identify different hosts over time. It is
+			// safer to retain the IP than invent attribution.
+			return "", true, true
+		}
+	}
+	return candidate, found, false
+}
+
 func splitHost(dest string) string {
 	if host, _, err := net.SplitHostPort(dest); err == nil {
 		return host
 	}
 	return dest
+}
+
+func destPort(dest string) uint16 {
+	_, port, err := net.SplitHostPort(dest)
+	if err != nil {
+		return 0
+	}
+	var n uint16
+	if _, err := fmt.Sscanf(port, "%d", &n); err != nil {
+		return 0
+	}
+	return n
+}
+
+func tcpFlowKey(sourceIP, destIP string, sourcePort, destinationPort uint16) string {
+	if sourceIP == "" || destIP == "" || sourcePort == 0 || destinationPort == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s|%s|%d|%d", sourceIP, destIP, sourcePort, destinationPort)
 }
 
 func isLoopback(ip string) bool {

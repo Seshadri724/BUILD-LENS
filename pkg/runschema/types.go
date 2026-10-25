@@ -53,6 +53,11 @@ type Event struct {
 	Comm string `json:"comm"`
 	Path string `json:"path,omitempty"`
 	Dest string `json:"dest,omitempty"`
+	// TCP ports identify a connection when correlating packet-level SNI with
+	// process-level connect events. They are unset for non-TCP observations.
+	Source     string `json:"source,omitempty"`
+	SourcePort uint16 `json:"source_port,omitempty"`
+	DestPort   uint16 `json:"dest_port,omitempty"`
 	// Host is set on "dns" events: the name that resolved to Dest (an IP, no port).
 	Host    string `json:"host,omitempty"`
 	Cmdline string `json:"cmdline,omitempty"`

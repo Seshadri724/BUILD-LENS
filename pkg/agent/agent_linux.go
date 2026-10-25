@@ -281,12 +281,15 @@ func Record(opts RecordOptions) error {
 			counts.connect++
 			dest := formatDest(ev.Family, ev.Daddr, ev.Dport)
 			e := runschema.Event{
-				Kind: "connect",
-				TS:   nowNano,
-				PID:  ev.PID,
-				PPID: ev.PPID,
-				Comm: comm,
-				Dest: dest,
+				Kind:       "connect",
+				TS:         nowNano,
+				PID:        ev.PID,
+				PPID:       ev.PPID,
+				Comm:       comm,
+				Dest:       dest,
+				Source:     formatAddr(ev.Family, ev.Saddr),
+				SourcePort: binary.BigEndian.Uint16(ev.Sport[:]),
+				DestPort:   binary.BigEndian.Uint16(ev.Dport[:]),
 			}
 			if opts.Debug {
 				log.Printf("[debug] connect pid=%d comm=%s dest=%s", e.PID, e.Comm, e.Dest)
@@ -336,6 +339,11 @@ func Record(opts RecordOptions) error {
 		var key uint32 = 0
 		_ = objs.DropStats.Lookup(&key, &ringBufferDrops)
 	}
+	var enforceRingBufferDrops uint64
+	if enforce != nil && enforce.objs.EnforceDropStats != nil {
+		var key uint32 = 0
+		_ = enforce.objs.EnforceDropStats.Lookup(&key, &enforceRingBufferDrops)
+	}
 
 	var fileSize int64
 	if outFile != nil {
@@ -346,8 +354,8 @@ func Record(opts RecordOptions) error {
 	}
 
 	elapsed := time.Since(startTime)
-	log.Printf("BuildLens agent: finished in %s. Events: %d exec, %d open, %d connect, %d send flows (drops: %d)",
-		elapsed, counts.exec, counts.open, counts.connect, counts.send, ringBufferDrops)
+	log.Printf("BuildLens agent: finished in %s. Events: %d exec, %d open, %d connect, %d send flows (probe drops: %d, audit drops: %d)",
+		elapsed, counts.exec, counts.open, counts.connect, counts.send, ringBufferDrops, enforceRingBufferDrops)
 
 	// Write shutdown marker
 	_ = os.WriteFile(donePath, []byte("done\n"), 0o644)
@@ -355,11 +363,12 @@ func Record(opts RecordOptions) error {
 	if opts.StatsOut != "" {
 		cpuTime, _ := ReadProcessCPUTimeMs(os.Getpid())
 		st := AgentStats{
-			RuntimeMS:       elapsed.Milliseconds(),
-			EventsTotal:     int(counts.exec+counts.open+counts.connect+counts.send) + dnsCount + sniCount + enforceCount,
-			RingBufferDrops: ringBufferDrops,
-			FileSize:        fileSize,
-			AgentCPUTimeMS:  cpuTime,
+			RuntimeMS:              elapsed.Milliseconds(),
+			EventsTotal:            int(counts.exec+counts.open+counts.connect+counts.send) + dnsCount + sniCount + enforceCount,
+			RingBufferDrops:        ringBufferDrops,
+			EnforceRingBufferDrops: enforceRingBufferDrops,
+			FileSize:               fileSize,
+			AgentCPUTimeMS:         cpuTime,
 			Counts: map[string]int{
 				"exec":       int(counts.exec),
 				"open":       int(counts.open),
@@ -386,6 +395,14 @@ func formatDest(family uint8, daddr [16]byte, dport [2]byte) string {
 		ip = net.IP(daddr[:])
 	}
 	return net.JoinHostPort(ip.String(), fmt.Sprint(binary.BigEndian.Uint16(dport[:])))
+}
+
+func formatAddr(family uint8, addr [16]byte) string {
+	ip := net.IP(addr[:4])
+	if family == afInet6 {
+		ip = net.IP(addr[:])
+	}
+	return ip.String()
 }
 
 func cString(b []byte) string {

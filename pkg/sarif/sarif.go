@@ -96,11 +96,11 @@ func FromManifest(m runschema.Manifest) logFile {
 		msg := fmt.Sprintf("%s\n\n"+
 			"Package: %s\n"+
 			"Lifecycle: %s\n"+
-			"Sensitive file: %s\n"+
+			"Sensitive path opened: %s\n"+
 			"Process chain: %s\n"+
 			"Destination: %s\n"+
-			"Bytes sent: %s\n"+
-			"Elapsed time: %d ms\n"+
+			"TCP bytes accepted for process/destination over run: %s\n"+
+			"Time from open to connection: %d ms\n"+
 			"Confidence: %s\n\n"+
 			"Recommended action:\n%s",
 			headline(f), pkgDisplay, lifecycle, fileDisplay(f), chain, destDisplay(f), bytesSent(f), f.Aggregatable.ElapsedMS, confidence, advice(f))
@@ -144,11 +144,11 @@ func FromManifest(m runschema.Manifest) logFile {
 				Version:        m.RulesetVersion,
 				Rules: []rule{{
 					ID:               "TAINTED_EGRESS",
-					ShortDescription: text{Text: "Sensitive file read followed by unexpected network egress"},
+					ShortDescription: text{Text: "Successful sensitive-path open followed by an outbound TCP connection (correlated evidence)"},
 					HelpURI:          "https://github.com/buildlens/buildlens/blob/main/docs/rules/TAINTED_EGRESS.md",
 				}, {
 					ID:               "PROCESS_MEMORY_READ",
-					ShortDescription: text{Text: "Process read another process's memory or environment"},
+					ShortDescription: text{Text: "Process successfully opened another process's memory or environment path"},
 				}, {
 					ID:               "INSTALL_SCRIPT_EGRESS",
 					ShortDescription: text{Text: "Dependency install script contacted a host other than the package registry"},
@@ -169,13 +169,15 @@ func GenerateStepSummary(m runschema.Manifest) string {
 	if m.Status == "degraded" {
 		sb.WriteString("### ⚠️ BuildLens Runtime: DEGRADED\n\n")
 		sb.WriteString(fmt.Sprintf("**Reason:** `%s`\n\n", m.AgentHealth.DegradedReason))
+		sb.WriteString(fmt.Sprintf("**Events observed:** %d · **Events dropped:** %d\n\n", m.AgentHealth.EventsSeen, m.AgentHealth.EventsDropped))
 		sb.WriteString("> BuildLens operated in fail-open mode. Builds were not interrupted, but complete runtime observation was unavailable.\n")
 		return sb.String()
 	}
 
 	if len(m.Findings) == 0 {
-		sb.WriteString("### ✅ BuildLens Runtime: CLEAN\n\n")
-		sb.WriteString("No suspicious credential access or unauthorized exfiltration detected during build.\n\n")
+		sb.WriteString("### ✅ BuildLens Runtime: NO FINDINGS\n\n")
+		sb.WriteString("No configured findings were produced from the events BuildLens captured. This is not proof that the build had no suspicious activity.\n\n")
+		sb.WriteString(fmt.Sprintf("**Events observed:** %d · **Events dropped:** %d\n\n", m.AgentHealth.EventsSeen, m.AgentHealth.EventsDropped))
 		sb.WriteString(agentSection(m))
 		return sb.String()
 	}
@@ -202,26 +204,19 @@ func GenerateStepSummary(m runschema.Manifest) string {
 		if confidence == "" {
 			confidence = "unknown"
 		}
-		confidencePct := "90%"
-		if confidence == "confirmed" {
-			confidencePct = "99%"
-		} else if confidence == "unknown" {
-			confidencePct = "50%"
-		}
-
 		sb.WriteString(fmt.Sprintf("#### Finding %d: %s\n\n", i+1, f.Rule))
 		sb.WriteString(fmt.Sprintf("- **Package:** `%s`\n", pkgDisplay))
 		if lifecycle != "" {
 			sb.WriteString(fmt.Sprintf("- **Lifecycle:** `%s`\n", lifecycle))
 		}
 		if f.Context.Path != "" {
-			sb.WriteString(fmt.Sprintf("- **Sensitive File:** `%s` (%s)\n", f.Context.Path, f.Aggregatable.FileTier))
+			sb.WriteString(fmt.Sprintf("- **Sensitive Path Opened:** `%s` (%s; successful `openat`)\n", f.Context.Path, f.Aggregatable.FileTier))
 		}
 		sb.WriteString(fmt.Sprintf("- **Process Chain:** `%s`\n", chain))
 		sb.WriteString(fmt.Sprintf("- **Destination:** `%s`\n", destDisplay(f)))
-		sb.WriteString(fmt.Sprintf("- **Bytes Sent:** `%s`\n", bytesSent(f)))
-		sb.WriteString(fmt.Sprintf("- **Elapsed Time:** `%d ms`\n", f.Aggregatable.ElapsedMS))
-		sb.WriteString(fmt.Sprintf("- **Confidence:** `%s (%s)`\n\n", confidence, confidencePct))
+		sb.WriteString(fmt.Sprintf("- **TCP Bytes Accepted for Process/Destination (run total):** `%s`\n", bytesSent(f)))
+		sb.WriteString(fmt.Sprintf("- **Time from Open to Connection:** `%d ms`\n", f.Aggregatable.ElapsedMS))
+		sb.WriteString(fmt.Sprintf("- **Package Attribution Confidence:** `%s`\n\n", confidence))
 		if f.Context.Agent != "" {
 			sb.WriteString(fmt.Sprintf("- **Via AI agent:** `%s`\n\n", f.Context.Agent))
 		}
@@ -285,7 +280,7 @@ func codeList(items []string) string {
 func headline(f runschema.Finding) string {
 	switch f.Rule {
 	case "PROCESS_MEMORY_READ":
-		return "Critical: dependency read another process's memory or environment"
+		return "Critical: process opened another process's memory or environment path"
 	case "INSTALL_SCRIPT_EGRESS":
 		return "High: dependency install script contacted an unexpected host"
 	case "ENV_EXFIL":

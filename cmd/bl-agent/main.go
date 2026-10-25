@@ -97,10 +97,10 @@ func score(args []string) error {
 						health.DegradedReason = fmt.Sprintf("stats_file_invalid: %v", err)
 					} else {
 						health.EventsSeen = uint64(st.EventsTotal)
-						health.EventsDropped = st.RingBufferDrops
-						if st.RingBufferDrops > 0 {
+						health.EventsDropped = st.RingBufferDrops + st.EnforceRingBufferDrops
+						if health.EventsDropped > 0 {
 							health.Degraded = true
-							health.DegradedReason = fmt.Sprintf("ring_buffer_drop: %d event(s) dropped by kernel", st.RingBufferDrops)
+							health.DegradedReason = fmt.Sprintf("ring_buffer_drop: %d probe event(s), %d audit event(s) dropped by kernel", st.RingBufferDrops, st.EnforceRingBufferDrops)
 						}
 					}
 				}
@@ -167,7 +167,7 @@ func printSummary(m runschema.Manifest) {
 		if dest == "" {
 			dest = "none"
 		}
-		line := fmt.Sprintf("[%s] %s | pkg: %s | file: %s | dest: %s | bytes sent: %s | chain: %s",
+		line := fmt.Sprintf("[%s] %s | pkg: %s | path opened: %s | dest: %s | TCP bytes counted: %s | chain: %s",
 			f.Severity, f.Rule, pkgName, f.Context.Path, dest, bytesSent, chain)
 		if f.Context.Agent != "" {
 			line += " | via AI agent: " + f.Context.Agent

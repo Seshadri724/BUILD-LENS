@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { spawn, execSync } = require('child_process');
+const { spawn, execFileSync, execSync } = require('child_process');
 
 function saveState(key, value) {
   const statePath = process.env.GITHUB_STATE;
@@ -56,7 +56,7 @@ function main() {
     agentBin = path.join(runDir, 'bl-agent');
     console.log('::warning::Prebuilt binary not found at action/bin/linux-amd64/bl-agent; falling back to development `go build` compilation...');
     try {
-      execSync(`go build -o "${agentBin}" ./cmd/bl-agent`, {
+      execFileSync('go', ['build', '-o', agentBin, './cmd/bl-agent'], {
         cwd: actionPath,
         stdio: 'inherit',
       });

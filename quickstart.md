@@ -1,6 +1,6 @@
-# Product quickstart (Phase 1 output path)
+# BuildLens quickstart
 
-The kernel probe is still the Phase 0 spike. What you can ship today is the **score → manifest → SARIF** loop.
+The GitHub Action records Linux runtime events and scores them in its post step. Findings are evidence-based investigation leads; a successful file open followed by a connection does not prove file contents were sent. See [BETA.md](BETA.md) for supported scope and data handling.
 
 ## Local (no eBPF)
 
@@ -24,7 +24,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: Seshadri724/BUILD-LENS@v0.2.0
+      - uses: Seshadri724/BUILD-LENS@v0.2.3
       - uses: actions/checkout@v5
       - run: npm ci && npm test
 ```
@@ -43,8 +43,8 @@ Package name will be `unknown` until attribution ships. The finding still names 
 
 ## From observe to audit
 
-Audit mode turns clean runs into a reviewable egress allowlist — the stepping
-stone to block-mode enforcement (Phase 2).
+Audit mode turns clean runs into a reviewable record of observed egress. It is
+still observe-only and does not block connections.
 
 ```yaml
 - uses: Seshadri724/BUILD-LENS@v0

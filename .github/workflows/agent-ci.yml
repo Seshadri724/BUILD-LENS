@@ -34,8 +34,8 @@ jobs:
           # artifacts; the Linux build job tests the CLI after generation.
           # pkg/agent and pkg/sarif are covered there and in live integration;
           # every other pure-Go package runs here.
-          go test -v ./pkg/attribution ./pkg/correlate ./pkg/policy ./pkg/triage
-          go vet ./pkg/attribution ./pkg/correlate ./pkg/policy ./pkg/triage
+          go test -v ./pkg/attribution ./pkg/correlate ./pkg/policy ./pkg/sarif ./pkg/triage
+          go vet ./pkg/attribution ./pkg/correlate ./pkg/policy ./pkg/sarif ./pkg/triage
 
   build-linux-agent:
     name: Linux eBPF Generation & Binary Build
@@ -235,6 +235,7 @@ jobs:
 
       - name: Step C — Test Action JavaScript Lifecycle (main.js & post.js)
         run: |
+          node action/post.test.js
           export INPUT_MANIFEST="action-manifest.json"
           export INPUT_SARIF="action-sarif.sarif"
           export INPUT_LOCKFILE="testdata/fixtures/live-integration/package-lock.json"
