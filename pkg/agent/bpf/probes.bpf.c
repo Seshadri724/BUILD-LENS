@@ -140,6 +140,8 @@ static __always_inline void fill_common(struct event *e, __u8 kind)
 // Because bpf_probe_read_user_str NUL-terminates within op->path[0..ulen-1],
 // breaking on p[i] == 0 and short-circuiting non-zero char comparisons ensures
 // stale scratch bytes beyond the NUL terminator can never match.
+// Returns: 0 = ignore, 1 = sensitive path (skip pure O_WRONLY), 2 = bl_canary
+// decoy (always record regardless of open access mode).
 static __always_inline int is_sensitive_path(const char *p, int len)
 {
 	if (len <= 0)
@@ -205,13 +207,9 @@ static __always_inline int is_sensitive_path(const char *p, int len)
 			if (p[i+1] == 'e' && p[i+2] == 't' && p[i+3] == 'c' && p[i+4] == '/' && p[i+5] == 's' && p[i+6] == 'h' && p[i+7] == 'a' && p[i+8] == 'd')
 				return 1;
 		} else if (c == 'b') {
-			// bl_canary
+			// bl_canary (bare "canary" removed to avoid noise on files like canary.js)
 			if (p[i+1] == 'l' && p[i+2] == '_' && p[i+3] == 'c' && p[i+4] == 'a' && p[i+5] == 'n' && p[i+6] == 'a' && p[i+7] == 'r' && p[i+8] == 'y')
-				return 1;
-		} else if (c == 'c') {
-			// canary
-			if (p[i+1] == 'a' && p[i+2] == 'n' && p[i+3] == 'a' && p[i+4] == 'r' && p[i+5] == 'y')
-				return 1;
+				return 2;
 		}
 	}
 
@@ -237,9 +235,6 @@ static __always_inline int is_sensitive_path(const char *p, int len)
 				if (p[i+1] == 'y' && p[i+2] == 'a' && p[i+3] == 'r' && p[i+4] == 'n' && p[i+5] == 'r' && p[i+6] == 'c')
 					return 1;
 			}
-		} else if (c == 'c' && i <= MAX_PATH_LEN - 7) {
-			if (p[i+1] == 'a' && p[i+2] == 'n' && p[i+3] == 'a' && p[i+4] == 'r' && p[i+5] == 'y')
-				return 1;
 		}
 	}
 
@@ -288,7 +283,7 @@ int handle_exit(void *ctx)
 	return 0;
 }
 
-static __always_inline int open_entry(const char *filename)
+static __always_inline int open_entry(const char *filename, __u64 flags)
 {
 	__u32 zero = 0;
 	struct open_path *op = bpf_map_lookup_elem(&open_scratch, &zero);
@@ -300,7 +295,14 @@ static __always_inline int open_entry(const char *filename)
 		return 0;
 
 	// Kernel-side filter: if not a sensitive pattern, exit immediately.
-	if (!is_sensitive_path(op->path, len))
+	int match = is_sensitive_path(op->path, len);
+	if (!match)
+		return 0;
+
+	// Skip pure O_WRONLY opens (e.g. build/setup creating .env or checkout
+	// writing .git/config) since they are not secret reads. Always retain
+	// bl_canary decoy touches (match == 2) regardless of access mode.
+	if (match == 1 && (flags & 3) == 1)
 		return 0;
 
 	// Emitted from sys_exit_open* only if the open succeeded.
@@ -340,7 +342,7 @@ static __always_inline int open_exit(long ret)
 SEC("tracepoint/syscalls/sys_enter_open")
 int handle_open(struct trace_event_raw_sys_enter *ctx)
 {
-	return open_entry((const char *)ctx->args[0]);
+	return open_entry((const char *)ctx->args[0], (__u64)ctx->args[1]);
 }
 
 SEC("tracepoint/syscalls/sys_exit_open")
@@ -352,7 +354,7 @@ int handle_open_exit(struct trace_event_raw_sys_exit *ctx)
 SEC("tracepoint/syscalls/sys_enter_openat")
 int handle_openat(struct trace_event_raw_sys_enter *ctx)
 {
-	return open_entry((const char *)ctx->args[1]);
+	return open_entry((const char *)ctx->args[1], (__u64)ctx->args[2]);
 }
 
 SEC("tracepoint/syscalls/sys_exit_openat")
@@ -364,7 +366,13 @@ int handle_openat_exit(struct trace_event_raw_sys_exit *ctx)
 SEC("tracepoint/syscalls/sys_enter_openat2")
 int handle_openat2(struct trace_event_raw_sys_enter *ctx)
 {
-	return open_entry((const char *)ctx->args[1]);
+	__u64 flags = 0;
+	const void *how = (const void *)ctx->args[2];
+	if (how) {
+		// struct open_how starts with __u64 flags; on read error keep flags=0 (fail-safe).
+		bpf_probe_read_user(&flags, sizeof(flags), how);
+	}
+	return open_entry((const char *)ctx->args[1], flags);
 }
 
 SEC("tracepoint/syscalls/sys_exit_openat2")

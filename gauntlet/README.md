@@ -55,3 +55,15 @@ Only use `--mock-allowlisted-host` in an isolated, ephemeral job where no subseq
 - **`PASS`**: Expected detection fired with a matching rule/canary finding (or a documented blind spot was unexpectedly closed).
 - **`MISS`**: Expected detection did not fire (gap to close in kernel probes or correlator).
 - **`BLIND_SPOT_DOCUMENTED`**: Scenario is intentionally outside BuildLens's current taint model (`10_ipc_split_known_blindspot.py`) and did not trigger.
+
+## Empirical Observations (Run #37, `ubuntu-22.04` / `6.8.0-1077-azure`)
+
+- **All 11 observation probes attached** with `ringbuf_bytes: 8388608`, `events_dropped: 0`, and zero map overflows across every scenario.
+- **`lsm_bpf: false`** on GitHub-hosted `ubuntu-22.04` (`6.8.0-1077-azure`); BPF LSM enforcement cannot be assumed on hosted runners.
+- **Process churn CPU:** `09_pid_reuse_stress` recorded `agent_cpu_time_ms: 960` over `1709 ms` wall time (469 events, 223 exec / 232 exit, 0 drops) — watch overhead in `fp-validation.yml`.
+- **Fixes applied after auditing Run #37 raw manifests:**
+  - `probes.bpf.c` now matches `bl_canary` only (bare `canary` leaked `08_canary_touch.py` into ringbuf) and skips pure `O_WRONLY` opens for non-canary paths so setup file creation does not taint processes.
+  - Scenario `02` now runs from an attributed `node_modules/gauntlet-allowlisted-pkg` directory over loopback TLS `:443` with ClientHello SNI `api.github.com` to test `ALLOWLISTED_HOST_EXFIL` honestly without touching `/etc/hosts`.
+  - Scenario `10` pre-creates `.env` before `bl-agent record` starts and spawns `producer` and `consumer` independently so no shared parent inherits taint.
+  - Scenario `06` backticks `` `/proc/<pid>/environ` `` so GitHub Markdown does not strip `<pid>` as HTML.
+  - Note: `sudo` opens `/etc/shadow` on every invocation (visible in raw event streams; harmless when `sudo` does not connect out).
