@@ -89,8 +89,12 @@ func Render(f runschema.Finding) string {
 		}
 	}
 	if b := f.Aggregatable.BytesSent; b != nil {
-		fmt.Fprintf(&sb, "- **Volume/timing:** `%d bytes accepted by TCP for this process and destination over the run; connection was %d ms after the open`\n", *b, f.Aggregatable.ElapsedMS)
-	} else if f.Aggregatable.ElapsedMS != 0 {
+		if f.Context.Path != "" {
+			fmt.Fprintf(&sb, "- **Volume/timing:** `%d bytes accepted by TCP for this process and destination over the run; connection was %d ms after the open`\n", *b, f.Aggregatable.ElapsedMS)
+		} else {
+			fmt.Fprintf(&sb, "- **Volume/timing:** `%d bytes accepted by TCP for this process and destination over the run`\n", *b)
+		}
+	} else if f.Context.Path != "" && f.Aggregatable.ElapsedMS != 0 {
 		fmt.Fprintf(&sb, "- **Volume/timing:** `byte volume not measured, connection was %d ms after the open`\n", f.Aggregatable.ElapsedMS)
 	}
 	if f.Context.Agent != "" {
@@ -126,6 +130,13 @@ func fixBlock(f runschema.Finding) string {
 		}
 	case pkg.IsUnknown():
 		sb.WriteString("  Identify the responsible dependency from the process chain above, then remove or pin it.\n")
+	case f.Rule == "INSTALL_SCRIPT_EGRESS":
+		if h := f.Aggregatable.DestHost; h != "" {
+			fmt.Fprintf(&sb, "  Verify `%s` belongs to `%s`. If expected (e.g. a binary mirror), allow it via `allow-hosts: %q`; otherwise remove the dependency:\n", h, pkg.Name, h)
+		} else {
+			fmt.Fprintf(&sb, "  Verify this outbound call is expected for `%s`; otherwise remove the dependency:\n", pkg.Name)
+		}
+		fmt.Fprintf(&sb, "  ```bash\n  npm uninstall %s && npm install --package-lock-only\n  ```\n", pkg.Name)
 	default:
 		fmt.Fprintf(&sb, "  ```bash\n  npm uninstall %s && npm install --package-lock-only\n  ```\n", pkg.Name)
 	}

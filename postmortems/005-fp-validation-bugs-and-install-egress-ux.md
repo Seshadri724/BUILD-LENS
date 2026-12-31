@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-31
 - **Affected run:** `fp-validation` Run [`52949442262`](https://github.com/Seshadri724/BUILD-LENS/actions/runs/52949442262) (`bbcacff`)
-- **Status:** Harness fixes shipped in `bbcacff`; `express-npm` & `INSTALL_SCRIPT_EGRESS` UX fixes queued for post-`cp03-compare` cleanup.
+- **Status:** All items fixed (`bbcacff` harness + follow-up UX/copy commit).
 
 ## Issues caught before running (`bbcacff` fixed all 4)
 

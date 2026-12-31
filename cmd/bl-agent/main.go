@@ -276,8 +276,12 @@ func printSummary(m runschema.Manifest, minimal bool) {
 			if chain == "" {
 				chain = f.Context.Comm
 			}
-			line = fmt.Sprintf("[%s] %s | pkg: %s | path opened: %s | dest: %s | TCP bytes counted: %s | chain: %s",
-				f.Severity, f.Rule, pkgName, f.Context.Path, dest, bytesSent, chain)
+			pathPart := ""
+			if f.Context.Path != "" {
+				pathPart = fmt.Sprintf(" | path opened: %s", f.Context.Path)
+			}
+			line = fmt.Sprintf("[%s] %s | pkg: %s%s | dest: %s | TCP bytes counted: %s | chain: %s",
+				f.Severity, f.Rule, pkgName, pathPart, dest, bytesSent, chain)
 			if f.Context.Agent != "" {
 				line += " | via AI agent: " + f.Context.Agent
 			}
@@ -285,9 +289,12 @@ func printSummary(m runschema.Manifest, minimal bool) {
 		// On Actions, the annotation line replaces the plain one: it still prints in
 		// the log, and also shows on the run page and PR checks.
 		if os.Getenv("GITHUB_ACTIONS") == "true" {
-			annotation := "warning"
-			if f.Severity == "critical" {
+			annotation := "notice"
+			switch f.Severity {
+			case "critical":
 				annotation = "error"
+			case "high":
+				annotation = "warning"
 			}
 			fmt.Printf("::%s title=BuildLens %s::%s\n", annotation, f.Rule,
 				strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A").Replace(line))

@@ -57,12 +57,14 @@ func TestRenderTaintedEgress(t *testing.T) {
 }
 
 func TestRenderInstallScriptEgress(t *testing.T) {
+	b := uint64(1255)
 	f := runschema.Finding{
 		Rule:     "INSTALL_SCRIPT_EGRESS",
-		Severity: "high",
+		Severity: "medium",
 		Aggregatable: runschema.FindingAgg{
-			Package:  runschema.PackageID{Ecosystem: "npm", Name: "quiet-beacon", Version: "1.0.0"},
-			DestHost: "203.0.113.77",
+			Package:   runschema.PackageID{Ecosystem: "npm", Name: "quiet-beacon", Version: "1.0.0"},
+			DestHost:  "203.0.113.77",
+			BytesSent: &b,
 		},
 		Context: runschema.FindingContext{
 			PID:          11,
@@ -78,10 +80,13 @@ func TestRenderInstallScriptEgress(t *testing.T) {
 		},
 	}
 	out := triage.Render(f)
-	for _, want := range []string{"INSTALL_SCRIPT_EGRESS", "203.0.113.77", "npm uninstall quiet-beacon"} {
+	for _, want := range []string{"INSTALL_SCRIPT_EGRESS", "203.0.113.77", `allow-hosts: "203.0.113.77"`, "1255 bytes accepted by TCP"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("narrative missing %q:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "after the open") {
+		t.Errorf("file-less finding must not report open timing:\n%s", out)
 	}
 	// No credential tier involved: no rotate note.
 	if strings.Contains(out, "Consider rotating credentials") {

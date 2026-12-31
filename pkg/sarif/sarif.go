@@ -113,27 +113,41 @@ func FromManifest(m runschema.Manifest) logFile {
 			confidence = "unknown"
 		}
 
-		msg := fmt.Sprintf("%s\n\n"+
-			"Package: %s\n"+
-			"Lifecycle: %s\n"+
-			"Sensitive path opened: %s\n"+
-			"Process chain: %s\n"+
-			"Destination: %s\n"+
-			"TCP bytes accepted for process/destination over run: %s\n"+
-			"Time from open to connection: %d ms\n"+
-			"Confidence: %s\n\n"+
-			"Recommended action:\n%s",
-			headline(sf), pkgDisplay, lifecycle, fileDisplay(sf), chain, destDisplay(sf), bytesSent(sf), sf.Aggregatable.ElapsedMS, confidence, advice(sf))
+		var msgParts []string
+		msgParts = append(msgParts, headline(sf), "")
 		if sf.Context.Agent != "" {
-			msg = strings.Replace(msg, "\nPackage:", "\nAI agent: "+sf.Context.Agent+"\nPackage:", 1)
+			msgParts = append(msgParts, "AI agent: "+sf.Context.Agent)
 		}
 		if sf.Context.StepName != "" {
-			msg = strings.Replace(msg, "\nPackage:", "\nStep: "+sf.Context.StepName+"\nPackage:", 1)
+			msgParts = append(msgParts, "Step: "+sf.Context.StepName)
 		}
 		if sf.Context.Canary {
-			msg = strings.Replace(msg, "\nPackage:", "\nCanary decoy: true\nPackage:", 1)
+			msgParts = append(msgParts, "Canary decoy: true")
 		}
-		msg += "\n\n" + triage.Render(sf)
+		msgParts = append(msgParts,
+			"Package: "+pkgDisplay,
+			"Lifecycle: "+lifecycle,
+		)
+		if sf.Context.Path != "" {
+			msgParts = append(msgParts, "Sensitive path opened: "+sf.Context.Path)
+		}
+		msgParts = append(msgParts,
+			"Process chain: "+chain,
+			"Destination: "+destDisplay(sf),
+			"TCP bytes accepted for process/destination over run: "+bytesSent(sf),
+		)
+		if sf.Context.Path != "" {
+			msgParts = append(msgParts, fmt.Sprintf("Time from open to connection: %d ms", sf.Aggregatable.ElapsedMS))
+		}
+		msgParts = append(msgParts,
+			"Confidence: "+confidence,
+			"",
+			"Recommended action:",
+			advice(sf),
+			"",
+			triage.Render(sf),
+		)
+		msg := strings.Join(msgParts, "\n")
 
 		fp := f.Context.Fingerprint
 		if fp == "" {
@@ -285,7 +299,9 @@ func GenerateStepSummaryWithOptions(m runschema.Manifest, opts SummaryOptions) s
 		if sf.Context.Cmdline != "" {
 			sb.WriteString(fmt.Sprintf("- **Command:** `%s`\n", sf.Context.Cmdline))
 		}
-		sb.WriteString(fmt.Sprintf("- **Time from Open to Connection:** `%d ms`\n", sf.Aggregatable.ElapsedMS))
+		if sf.Context.Path != "" {
+			sb.WriteString(fmt.Sprintf("- **Time from Open to Connection:** `%d ms`\n", sf.Aggregatable.ElapsedMS))
+		}
 		sb.WriteString(fmt.Sprintf("- **Package Attribution Confidence:** `%s`\n", confidence))
 		if sf.Context.StepName != "" {
 			sb.WriteString(fmt.Sprintf("- **Step:** `%s`\n", sf.Context.StepName))
@@ -305,6 +321,8 @@ func GenerateStepSummaryWithOptions(m runschema.Manifest, opts SummaryOptions) s
 		sb.WriteString("\n**Recommended Action:**\n")
 		if pkg.Ecosystem == "agent" {
 			sb.WriteString(triage.PromptInjectionAdvice + "\n\n")
+		} else if f.Rule == "INSTALL_SCRIPT_EGRESS" && f.Aggregatable.DestHost != "" {
+			sb.WriteString(fmt.Sprintf("Verify `%s` belongs to `%s`. If it is an expected binary mirror, add it via `allow-hosts: %q`; otherwise remove the dependency:\n\n```bash\nnpm uninstall %s && npm install --package-lock-only\n```\n\n", f.Aggregatable.DestHost, pkg.Name, f.Aggregatable.DestHost, pkg.Name))
 		} else {
 			sb.WriteString("```bash\nnpm uninstall " + pkg.Name + " && npm install --package-lock-only\n```\n\n")
 		}
@@ -432,6 +450,12 @@ func advice(f runschema.Finding) string {
 	if f.Aggregatable.Package.Ecosystem == "agent" {
 		return strings.ReplaceAll(triage.PromptInjectionAdvice, "`", "")
 	}
+	if f.Rule == "INSTALL_SCRIPT_EGRESS" {
+		if h := f.Aggregatable.DestHost; h != "" {
+			return fmt.Sprintf("Verify %s belongs to the dependency; if expected, add it via allow-hosts (%s), otherwise remove the dependency.", h, h)
+		}
+		return "Verify this outbound call belongs to the dependency; otherwise remove it and regenerate the lockfile."
+	}
 	return "Remove the dependency and regenerate package-lock.json."
 }
 
@@ -447,7 +471,7 @@ func headline(f runschema.Finding) string {
 	case "PROCESS_MEMORY_READ":
 		return "Critical: process opened another process's memory or environment path"
 	case "INSTALL_SCRIPT_EGRESS":
-		return "High: dependency install script contacted an unexpected host"
+		return "Medium: dependency install script contacted an unexpected host"
 	case "ENV_EXFIL":
 		return "High: install script holding secrets contacted an unexpected host"
 	case "CANARY_TRIGGERED":
@@ -459,10 +483,14 @@ func headline(f runschema.Finding) string {
 }
 
 func level(f runschema.Finding) string {
-	if f.Severity == "critical" {
+	switch f.Severity {
+	case "critical":
 		return "error"
+	case "high":
+		return "warning"
+	default:
+		return "note"
 	}
-	return "warning"
 }
 
 func fileDisplay(f runschema.Finding) string {

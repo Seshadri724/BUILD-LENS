@@ -650,9 +650,15 @@ func ScoreWithOptions(events []runschema.Event, opts ScoreOptions) runschema.Man
 					ctx.EnvVars = slices.Clone(envVars)
 				}
 				fillContextMeta(&ctx, e, proc, e.Canary)
+				// Untainted install script with no sensitive env vars is a lower-confidence
+				// signal (often legitimate binary mirrors like Puppeteer or Prisma).
+				severity := "medium"
+				if rule == ruleEnvExfil {
+					severity = "high"
+				}
 				findings = append(findings, runschema.Finding{
 					Rule:     rule,
-					Severity: "high",
+					Severity: severity,
 					Aggregatable: runschema.FindingAgg{
 						Package:  proc.Attribution.Package,
 						DestHost: dHost,

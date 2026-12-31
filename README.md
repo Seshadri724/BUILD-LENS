@@ -115,7 +115,7 @@ See [quickstart.md](quickstart.md) for local walkthroughs without Linux eBPF.
 | `TAINTED_EGRESS` | critical | Process (or descendant) opens a sensitive path then connects within the taint window. |
 | `PROCESS_MEMORY_READ` | critical | Process opens another process's `/proc/<pid>/mem` or `/proc/<pid>/environ` (excludes verified self/agent binary). |
 | `ENV_EXFIL` | high | Install script holding secret-named env variables contacts an unexpected host. |
-| `INSTALL_SCRIPT_EGRESS` | high | Install script contacts a non-registry host. |
+| `INSTALL_SCRIPT_EGRESS` | medium | Untainted install script with no sensitive env vars contacts a non-registry host (suggests `allow-hosts` review). |
 
 ---
 

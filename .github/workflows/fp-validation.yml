@@ -71,7 +71,7 @@ jobs:
           - name: express-npm
             kind: repo
             repo: expressjs/express
-            install: npm ci --no-audit --no-fund
+            install: npm install --no-audit --no-fund
             lockfile: target-repo/package-lock.json
             allow_hosts: ""
           - name: axios-npm
