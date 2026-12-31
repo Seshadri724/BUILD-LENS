@@ -32,7 +32,7 @@ func Record(opts RecordOptions) error {
 	selfPID := uint32(os.Getpid())
 
 	if dir := filepath.Dir(opts.OutPath); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o700)
+		_ = mkdirPrivate(dir)
 	}
 
 	readyPath := opts.OutPath + ".ready"
@@ -41,7 +41,7 @@ func Record(opts RecordOptions) error {
 	// Fail-open check: BTF must be present on Linux runner
 	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); os.IsNotExist(err) {
 		log.Printf("BuildLens agent: /sys/kernel/btf/vmlinux missing — operating in fail-open mode")
-		_ = os.WriteFile(readyPath, []byte("ready\n"), 0o600)
+		_ = writeFilePrivate(readyPath, []byte("ready\n"))
 		defer os.Remove(readyPath)
 
 		sigCh := make(chan os.Signal, 1)
@@ -55,7 +55,7 @@ func Record(opts RecordOptions) error {
 		} else {
 			<-sigCh
 		}
-		_ = os.WriteFile(donePath, []byte("done\n"), 0o600)
+		_ = writeFilePrivate(donePath, []byte("done\n"))
 		return nil
 	}
 
@@ -209,6 +209,7 @@ func Record(opts RecordOptions) error {
 		if err != nil {
 			return fmt.Errorf("create events output file: %w", err)
 		}
+		chownFileToSudoCaller(f)
 		defer f.Close()
 		outFile = f
 		enc = json.NewEncoder(f)
@@ -283,7 +284,7 @@ func Record(opts RecordOptions) error {
 	}
 
 	// Signal readiness to workflow steps
-	if err := os.WriteFile(readyPath, []byte("ready\n"), 0o600); err != nil {
+	if err := writeFilePrivate(readyPath, []byte("ready\n")); err != nil {
 		close(stopHeartbeat)
 		<-heartbeatDone
 		return fmt.Errorf("write readiness marker: %w", err)
@@ -519,7 +520,7 @@ func Record(opts RecordOptions) error {
 		elapsed, counts.exec, counts.exit, counts.open, counts.connect, counts.send, ringBufferDrops, enforceRingBufferDrops)
 
 	// Write shutdown marker
-	_ = os.WriteFile(donePath, []byte("done\n"), 0o600)
+	_ = writeFilePrivate(donePath, []byte("done\n"))
 
 	if opts.StatsOut != "" {
 		cpuTime, _ := ReadProcessCPUTimeMs(os.Getpid())
@@ -549,7 +550,7 @@ func Record(opts RecordOptions) error {
 			},
 		}
 		if b, err := json.MarshalIndent(st, "", "  "); err == nil {
-			_ = os.WriteFile(opts.StatsOut, b, 0o600)
+			_ = writeFilePrivate(opts.StatsOut, b)
 		}
 	}
 
@@ -566,18 +567,67 @@ func readLSMBpf() bool {
 
 func writeHeartbeat(path string) bool {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o700)
+		_ = mkdirPrivate(dir)
 	}
 	data := []byte(fmt.Sprintf("%d\n", time.Now().UnixNano()))
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := writeFilePrivate(tmp, data); err != nil {
 		return false
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		return os.WriteFile(path, data, 0o600) == nil
+		return writeFilePrivate(path, data) == nil
 	}
 	return true
+}
+
+// mkdirPrivate creates dir with mode 0o700 only if it does not yet exist, and
+// hands ownership to SUDO_UID:SUDO_GID when run under sudo. Pre-existing
+// directories (such as /tmp) are never chowned or chmodded.
+func mkdirPrivate(dir string) error {
+	if _, err := os.Stat(dir); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	chownPathToSudoCaller(dir)
+	return nil
+}
+
+// writeFilePrivate creates/truncates path with mode 0o600 and transfers
+// ownership to SUDO_UID:SUDO_GID when invoked via sudo so non-root post/score
+// steps can read the artifact while other local users cannot.
+func writeFilePrivate(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	chownFileToSudoCaller(f)
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
+}
+
+func chownFileToSudoCaller(f *os.File) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	if uid, gid, ok := ParseSudoOwner(os.Getenv("SUDO_UID"), os.Getenv("SUDO_GID")); ok {
+		_ = f.Chown(uid, gid)
+	}
+}
+
+func chownPathToSudoCaller(path string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	if uid, gid, ok := ParseSudoOwner(os.Getenv("SUDO_UID"), os.Getenv("SUDO_GID")); ok {
+		_ = os.Chown(path, uid, gid)
+	}
 }
 
 const afInet6 = 10

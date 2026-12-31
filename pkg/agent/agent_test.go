@@ -176,6 +176,30 @@ func TestHasLSMBpf(t *testing.T) {
 	}
 }
 
+func TestParseSudoOwner(t *testing.T) {
+	cases := []struct {
+		uidStr, gidStr string
+		wantUID        int
+		wantGID        int
+		wantOK         bool
+	}{
+		{"1001", "1001", 1001, 1001, true},
+		{" 1000 ", " 0 ", 1000, 0, true},
+		{"0", "0", 0, 0, false},
+		{"-1", "1000", 0, 0, false},
+		{"1000", "-1", 0, 0, false},
+		{"", "1000", 0, 0, false},
+		{"abc", "1000", 0, 0, false},
+	}
+	for _, tc := range cases {
+		uid, gid, ok := agent.ParseSudoOwner(tc.uidStr, tc.gidStr)
+		if uid != tc.wantUID || gid != tc.wantGID || ok != tc.wantOK {
+			t.Errorf("ParseSudoOwner(%q, %q) = (%d, %d, %v), want (%d, %d, %v)",
+				tc.uidStr, tc.gidStr, uid, gid, ok, tc.wantUID, tc.wantGID, tc.wantOK)
+		}
+	}
+}
+
 func TestRecordOptionsDefaults(t *testing.T) {
 	if os.Getenv("BUILDLENS_RUN_EBPF_TESTS") != "1" {
 		t.Skip("requires a privileged Linux eBPF environment; covered by live integration")

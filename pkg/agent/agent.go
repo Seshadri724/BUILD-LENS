@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	stdpath "path"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -120,6 +121,21 @@ func HasLSMBpf(data string) bool {
 		}
 	}
 	return false
+}
+
+// ParseSudoOwner parses SUDO_UID and SUDO_GID values when bl-agent runs under
+// sudo -n so private 0o600 files remain owned by the invoking non-root user
+// instead of root-only. Returns ok=false for invalid or root-only values.
+func ParseSudoOwner(uidStr, gidStr string) (uid, gid int, ok bool) {
+	uid, err := strconv.Atoi(strings.TrimSpace(uidStr))
+	if err != nil || uid <= 0 {
+		return 0, 0, false
+	}
+	gid, err = strconv.Atoi(strings.TrimSpace(gidStr))
+	if err != nil || gid < 0 {
+		return 0, 0, false
+	}
+	return uid, gid, true
 }
 
 // JobCgroupPath returns the cgroupv2 path of the current process for scoping
