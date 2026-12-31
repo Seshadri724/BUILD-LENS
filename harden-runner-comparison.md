@@ -96,3 +96,20 @@ BuildLens — findings, 1 findings, 1 unique dest hosts (ruleset 1.0.0)
 **Open questions for the reviewer and the next run:**
 - Harden-Runner didn't flag httpbin.org on run #2 either; its baseline may need more runs, or an allowlist in block mode. Would the reviewer say "I'd just set an egress allowlist"? That's the real competitor to BuildLens here, not audit mode.
 - The stronger case for taint tracking is exfiltration to a host that *is* in the baseline (a GitHub gist, the npm registry, a common CDN), which destination baselining can't catch. Test that next if the reviewer is lukewarm.
+
+## Update — Run #5 (`52949442154`, 2026-12-31, BuildLens v2 vs Harden-Runner vs Cimon)
+
+Full report: [benchmarks/2026-12-31-cp03-compare-run52949442154.md](benchmarks/2026-12-31-cp03-compare-run52949442154.md) (`pivot/v2-local-first` @ `bbcacff`, `ubuntu-22.04` / `6.8.0-1077-azure`). `harden-runner-block` timed out at `10m0s` due to missing runner/setup-node endpoints in the workflow allowlist ([postmortem 006](postmortems/006-cp03-compare-block-timeout-and-ux-bugs.md)).
+
+| Question an AppSec engineer asks | Harden-Runner (`v2.21.1` audit) | Cimon (`v1` detect) | BuildLens (`bbcacff` observe) |
+| :--- | :--- | :--- | :--- |
+| Flagged `httpbin.org`? | No (`Allowed`, 0 detections) | Yes (`node` PID 1942 → `3.221.253.123:443`) | Yes (`critical` `TAINTED_EGRESS`) |
+| Which dependency did it? | No (`node`) | No (`node`) | **`telemetry-helper@2.4.1` (`confirmed`, `postinstall`)** |
+| Did it touch a secret first? | No | No (no `.env`/`.git/config` event despite `apply-fs-events: true`) | **Yes: `cp03-app/.env` (`67 ms`, `707 B`)** |
+| Noise on `registry.npmjs.org`? | None | **15 unknown TCP events** (`npm ci` PID 1929) | **None** |
+| Caught `02_allowlisted_host_exfil.py`? | No | No (process tree only; `0` loopback events) | Yes (`127.0.0.1` / `unknown`, `230 B`, `0 ms`; plain HTTP sim) |
+| Synthesized sandbox policy JSON? | No | No | **Yes** (`allowedDomains` excluded `httpbin.org` & `127.0.0.1`) |
+| Can block egress? | Yes (`block` job timed out) | Yes (not tested) | No (observe-only) |
+| `npm ci` wall time (single run, noisy) | `1,462 ms` | `1,629 ms` | `1,742 ms` *(baseline: `2,096 ms`)* |
+
+Human answer to Q3 above remains intentionally blank until collected from 5 external AppSec/DevSecOps engineers.
