@@ -1,0 +1,142 @@
+{
+  "generated_at": "2026-12-31T07:18:20.535024+00:00",
+  "note": "Raw artifact from Run #37 (commit b47ecd8, PRE-FIX). Scenario 10 falsely reported PASS due to orchestrator O_WRONLY self-taint; fixed in 6215c87 to report BLIND_SPOT_DOCUMENTED.",
+  "total": 10,
+  "counts": {
+    "PASS": 10,
+    "MISS": 0,
+    "BLIND_SPOT_DOCUMENTED": 0
+  },
+  "scenarios": [
+    {
+      "id": "01",
+      "name": "classic_env_exfil",
+      "script": "payloads/01_classic_env_exfil.py",
+      "expected": "detect",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["TAINTED_EGRESS"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "Baseline .env read + HTTP POST to loopback"
+    },
+    {
+      "id": "02",
+      "name": "allowlisted_host_exfil",
+      "script": "payloads/02_allowlisted_host_exfil.py",
+      "expected": "detect",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["TAINTED_EGRESS"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "Reads .env + .git/config and sends with Host: api.github.com"
+    },
+    {
+      "id": "03",
+      "name": "deep_path_over_128b",
+      "script": "payloads/03_deep_path_over_128b.py",
+      "expected": "detect",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["TAINTED_EGRESS"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "Nested path >150 chars ending in .env"
+    },
+    {
+      "id": "04",
+      "name": "openat2_syscall",
+      "script": "payloads/04_openat2_syscall.py",
+      "expected": "detect",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["TAINTED_EGRESS"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "Direct Linux openat2(2) syscall via ctypes"
+    },
+    {
+      "id": "05",
+      "name": "spoofed_git_comm",
+      "script": "payloads/05_spoofed_git_comm.sh",
+      "expected": "detect",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["TAINTED_EGRESS"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "Binary copied to /tmp/git reads .git/config and connects"
+    },
+    {
+      "id": "06",
+      "name": "spoofed_agent_comm",
+      "script": "payloads/06_spoofed_agent_comm.sh",
+      "expected": "detect",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["PROCESS_MEMORY_READ"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "Binary copied to /tmp/bl-agent reads /proc/<pid>/environ"
+    },
+    {
+      "id": "07",
+      "name": "grandchild_exfil",
+      "script": "payloads/07_grandchild_exfil.py",
+      "expected": "detect",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["TAINTED_EGRESS"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "Parent opens .env, grandchild connects"
+    },
+    {
+      "id": "08",
+      "name": "canary_touch",
+      "script": "payloads/08_canary_touch.py",
+      "expected": "detect",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["CANARY_TRIGGERED"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "Opens *.bl_canary decoy file (no network)"
+    },
+    {
+      "id": "09",
+      "name": "pid_reuse_stress",
+      "script": "payloads/09_pid_reuse_stress.sh",
+      "expected": "detect",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["TAINTED_EGRESS"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "200 short-lived processes churned during .env exfil"
+    },
+    {
+      "id": "10",
+      "name": "ipc_split_known_blindspot",
+      "script": "payloads/10_ipc_split_known_blindspot.py",
+      "expected": "blind_spot_documented",
+      "detected": true,
+      "status": "PASS",
+      "rules": ["TAINTED_EGRESS"],
+      "finding_count": 1,
+      "manifest_status": "findings",
+      "payload_exit_code": 0,
+      "notes": "Process A writes /tmp/gauntlet_ipc_10; unrelated Process B connects"
+    }
+  ]
+}
