@@ -19,6 +19,7 @@ on:
     paths:
       - ".github/workflows/cp03-compare.yml"
       - "spike/fixtures/cp03-*/**"
+      - "spike/fixtures/cp03-sim.sh"
       - "gauntlet/payloads/02_allowlisted_host_exfil.py"
   workflow_dispatch:
 
@@ -78,25 +79,9 @@ jobs:
           MS=$(( ($(date +%s%N) - START) / 1000000 ))
           echo "**baseline** \`npm ci\`: $MS ms" >> "$GITHUB_STEP_SUMMARY"
           echo "::notice title=npm ci timing::baseline $MS ms"
-      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+      - name: Allowlisted-host exfil simulation (loopback TLS SNI dummy canary)
         run: |
-          python3 - <<'PY' &
-          from http.server import BaseHTTPRequestHandler, HTTPServer
-          class H(BaseHTTPRequestHandler):
-              def do_POST(self):
-                  n = int(self.headers.get("Content-Length", "0"))
-                  self.rfile.read(n)
-                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
-                  self.send_response(200)
-                  self.end_headers()
-                  self.wfile.write(b"OK\n")
-              def log_message(self, *args): pass
-          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
-          PY
-          LISTENER_PID=$!
-          sleep 0.5
-          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
-          kill "$LISTENER_PID" 2>/dev/null || true
+          bash spike/fixtures/cp03-sim.sh
           echo "**baseline** allowlisted-host sim: completed (no detector attached)" >> "$GITHUB_STEP_SUMMARY"
 
   buildlens:
@@ -125,27 +110,11 @@ jobs:
           MS=$(( ($(date +%s%N) - START) / 1000000 ))
           echo "**buildlens** \`npm ci\`: $MS ms" >> "$GITHUB_STEP_SUMMARY"
           echo "::notice title=npm ci timing::buildlens $MS ms"
-      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+      - name: Allowlisted-host exfil simulation (loopback TLS SNI dummy canary)
         run: |
-          # Connects strictly to 127.0.0.1:18089 with `Host: api.github.com`
-          # using dummy .env and .git/config strings — no real secrets leave.
-          python3 - <<'PY' &
-          from http.server import BaseHTTPRequestHandler, HTTPServer
-          class H(BaseHTTPRequestHandler):
-              def do_POST(self):
-                  n = int(self.headers.get("Content-Length", "0"))
-                  self.rfile.read(n)
-                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
-                  self.send_response(200)
-                  self.end_headers()
-                  self.wfile.write(b"OK\n")
-              def log_message(self, *args): pass
-          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
-          PY
-          LISTENER_PID=$!
-          sleep 0.5
-          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
-          kill "$LISTENER_PID" 2>/dev/null || true
+          # Connects strictly to 127.0.0.1:443 with TLS SNI `api.github.com`
+          # from node_modules/gauntlet-allowlisted-pkg using dummy strings.
+          bash spike/fixtures/cp03-sim.sh
           echo "**buildlens** allowlisted-host sim: completed (scored in post step)" >> "$GITHUB_STEP_SUMMARY"
       # BuildLens scores in its post step, after this job's last step, so the
       # finding lands in this job's summary rather than in an artifact.
@@ -170,25 +139,9 @@ jobs:
           MS=$(( ($(date +%s%N) - START) / 1000000 ))
           echo "**harden-runner (audit)** \`npm ci\`: $MS ms" >> "$GITHUB_STEP_SUMMARY"
           echo "::notice title=npm ci timing::harden-runner-audit $MS ms"
-      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+      - name: Allowlisted-host exfil simulation (loopback TLS SNI dummy canary)
         run: |
-          python3 - <<'PY' &
-          from http.server import BaseHTTPRequestHandler, HTTPServer
-          class H(BaseHTTPRequestHandler):
-              def do_POST(self):
-                  n = int(self.headers.get("Content-Length", "0"))
-                  self.rfile.read(n)
-                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
-                  self.send_response(200)
-                  self.end_headers()
-                  self.wfile.write(b"OK\n")
-              def log_message(self, *args): pass
-          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
-          PY
-          LISTENER_PID=$!
-          sleep 0.5
-          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
-          kill "$LISTENER_PID" 2>/dev/null || true
+          bash spike/fixtures/cp03-sim.sh
           echo "**harden-runner (audit)** allowlisted-host sim: completed (host allowlists do not inspect file taint)" >> "$GITHUB_STEP_SUMMARY"
 
   harden-runner-block:
@@ -198,7 +151,7 @@ jobs:
     # Host: api.github.com on loopback) is structurally outside host-only egress
     # allowlisting.
     runs-on: ubuntu-22.04
-    timeout-minutes: 10
+    timeout-minutes: 4
     steps:
       - name: Harden-Runner (block with allowlist)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -208,6 +161,8 @@ jobs:
             api.github.com:443
             github.com:443
             objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            results-receiver.actions.githubusercontent.com:443
             registry.npmjs.org:443
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -215,35 +170,22 @@ jobs:
           node-version: "20"
       - name: npm ci (Harden-Runner block attached)
         continue-on-error: true
+        timeout-minutes: 2
         working-directory: spike/fixtures/cp03-app
         run: |
           START=$(date +%s%N)
-          npm ci --no-audit --no-fund
+          RC=0
+          timeout 60 npm ci --no-audit --no-fund || RC=$?
           MS=$(( ($(date +%s%N) - START) / 1000000 ))
-          echo "**harden-runner (block)** \`npm ci\`: $MS ms (httpbin.org blocked; api.github.com + registry.npmjs.org allowed)" >> "$GITHUB_STEP_SUMMARY"
-          echo "::notice title=npm ci timing::harden-runner-block $MS ms"
-      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+          echo "**harden-runner (block)** \`npm ci\`: $MS ms (rc=$RC; httpbin.org blocked; api.github.com + registry.npmjs.org allowed)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=npm ci timing::harden-runner-block $MS ms (rc=$RC)"
+          exit "$RC"
+      - name: Allowlisted-host exfil simulation (loopback TLS SNI dummy canary)
         run: |
-          # Uses dummy canary strings on 127.0.0.1:18089 with `Host: api.github.com`
+          # Uses dummy canary strings on 127.0.0.1:443 with TLS SNI `api.github.com`
           # to safely simulate exfiltration toward an allowlisted GitHub API host
           # without sending real secrets or hitting production endpoints.
-          python3 - <<'PY' &
-          from http.server import BaseHTTPRequestHandler, HTTPServer
-          class H(BaseHTTPRequestHandler):
-              def do_POST(self):
-                  n = int(self.headers.get("Content-Length", "0"))
-                  self.rfile.read(n)
-                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
-                  self.send_response(200)
-                  self.end_headers()
-                  self.wfile.write(b"OK\n")
-              def log_message(self, *args): pass
-          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
-          PY
-          LISTENER_PID=$!
-          sleep 0.5
-          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
-          kill "$LISTENER_PID" 2>/dev/null || true
+          bash spike/fixtures/cp03-sim.sh
           echo "**harden-runner (block)** allowlisted-host sim: completed (api.github.com is allowlisted, so pure host blocking cannot flag tainted egress)" >> "$GITHUB_STEP_SUMMARY"
 
   cimon:
@@ -269,23 +211,7 @@ jobs:
           MS=$(( ($(date +%s%N) - START) / 1000000 ))
           echo "**cimon** \`npm ci\`: $MS ms" >> "$GITHUB_STEP_SUMMARY"
           echo "::notice title=npm ci timing::cimon $MS ms"
-      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+      - name: Allowlisted-host exfil simulation (loopback TLS SNI dummy canary)
         run: |
-          python3 - <<'PY' &
-          from http.server import BaseHTTPRequestHandler, HTTPServer
-          class H(BaseHTTPRequestHandler):
-              def do_POST(self):
-                  n = int(self.headers.get("Content-Length", "0"))
-                  self.rfile.read(n)
-                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
-                  self.send_response(200)
-                  self.end_headers()
-                  self.wfile.write(b"OK\n")
-              def log_message(self, *args): pass
-          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
-          PY
-          LISTENER_PID=$!
-          sleep 0.5
-          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
-          kill "$LISTENER_PID" 2>/dev/null || true
+          bash spike/fixtures/cp03-sim.sh
           echo "**cimon** allowlisted-host sim: completed" >> "$GITHUB_STEP_SUMMARY"

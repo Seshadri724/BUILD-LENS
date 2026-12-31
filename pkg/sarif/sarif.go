@@ -321,6 +321,8 @@ func GenerateStepSummaryWithOptions(m runschema.Manifest, opts SummaryOptions) s
 		sb.WriteString("\n**Recommended Action:**\n")
 		if pkg.Ecosystem == "agent" {
 			sb.WriteString(triage.PromptInjectionAdvice + "\n\n")
+		} else if pkg.IsUnknown() {
+			sb.WriteString("Identify the responsible dependency or step from the process chain above, then remove or pin it.\n\n")
 		} else if f.Rule == "INSTALL_SCRIPT_EGRESS" && f.Aggregatable.DestHost != "" {
 			sb.WriteString(fmt.Sprintf("Verify `%s` belongs to `%s`. If it is an expected binary mirror, add it via `allow-hosts: %q`; otherwise remove the dependency:\n\n```bash\nnpm uninstall %s && npm install --package-lock-only\n```\n\n", f.Aggregatable.DestHost, pkg.Name, f.Aggregatable.DestHost, pkg.Name))
 		} else {
@@ -449,6 +451,9 @@ func scrubSlice(items []string) []string {
 func advice(f runschema.Finding) string {
 	if f.Aggregatable.Package.Ecosystem == "agent" {
 		return strings.ReplaceAll(triage.PromptInjectionAdvice, "`", "")
+	}
+	if f.Aggregatable.Package.IsUnknown() {
+		return "Identify the responsible dependency or step from the process chain, then remove or pin it."
 	}
 	if f.Rule == "INSTALL_SCRIPT_EGRESS" {
 		if h := f.Aggregatable.DestHost; h != "" {

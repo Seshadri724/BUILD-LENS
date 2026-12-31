@@ -1571,8 +1571,9 @@ func isHighEntropyToken(tok string) bool {
 	if classes < 2 {
 		return false
 	}
-	// Preserve ordinary kebab-case identifiers (lowercase letters + hyphens only).
-	if hasLower && !hasUpper && !hasDigit && !strings.ContainsAny(tok, "_+=") {
+	// Preserve ordinary readable kebab-case / snake_case identifiers
+	// (e.g., buildlens-evidence-receipt, 02_allowlisted_host_exfil).
+	if isReadableIdentifier(tok) {
 		return false
 	}
 	var entropy float64
@@ -1582,6 +1583,47 @@ func isHighEntropyToken(tok string) bool {
 		entropy -= p * math.Log2(p)
 	}
 	return entropy >= 3.5
+}
+
+func isReadableIdentifier(tok string) bool {
+	if strings.ContainsAny(tok, "+=") {
+		return false
+	}
+	parts := strings.FieldsFunc(tok, func(r rune) bool {
+		return r == '-' || r == '_'
+	})
+	if len(parts) < 2 {
+		return false
+	}
+	words, numeric := 0, 0
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		allLower, allDigit := true, true
+		for _, r := range p {
+			if r < 'a' || r > 'z' {
+				allLower = false
+			}
+			if r < '0' || r > '9' {
+				allDigit = false
+			}
+		}
+		switch {
+		case allLower:
+			if len(p) >= 2 {
+				words++
+			}
+		case allDigit && len(p) <= 4:
+			numeric++
+			if numeric > 1 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return words >= 2
 }
 
 func redact(cmd string) string {

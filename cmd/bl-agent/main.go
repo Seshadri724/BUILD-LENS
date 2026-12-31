@@ -272,18 +272,22 @@ func printSummary(m runschema.Manifest, minimal bool) {
 			line = fmt.Sprintf("[%s] %s | pkg: %s | tier: %s | dest: %s | TCP bytes counted: %s",
 				f.Severity, f.Rule, pkgName, tier, dest, bytesSent)
 		} else {
-			chain := strings.Join(f.Context.ProcessChain, " → ")
+			scrubbedChain := make([]string, len(f.Context.ProcessChain))
+			for i, c := range f.Context.ProcessChain {
+				scrubbedChain[i] = correlate.RedactCommand(c)
+			}
+			chain := strings.Join(scrubbedChain, " → ")
 			if chain == "" {
-				chain = f.Context.Comm
+				chain = correlate.RedactCommand(f.Context.Comm)
 			}
 			pathPart := ""
 			if f.Context.Path != "" {
-				pathPart = fmt.Sprintf(" | path opened: %s", f.Context.Path)
+				pathPart = fmt.Sprintf(" | path opened: %s", correlate.RedactCommand(f.Context.Path))
 			}
 			line = fmt.Sprintf("[%s] %s | pkg: %s%s | dest: %s | TCP bytes counted: %s | chain: %s",
 				f.Severity, f.Rule, pkgName, pathPart, dest, bytesSent, chain)
 			if f.Context.Agent != "" {
-				line += " | via AI agent: " + f.Context.Agent
+				line += " | via AI agent: " + correlate.RedactCommand(f.Context.Agent)
 			}
 		}
 		// On Actions, the annotation line replaces the plain one: it still prints in

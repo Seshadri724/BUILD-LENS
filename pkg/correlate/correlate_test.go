@@ -749,10 +749,24 @@ func TestRedactCommandFormats(t *testing.T) {
 		})
 	}
 
-	// Ordinary kebab-case identifier should stay readable.
-	clean := "git checkout buildlens-evidence-receipt"
-	if got := correlate.RedactCommand(clean); got != clean {
-		t.Errorf("unexpectedly redacted benign command: got %q, want %q", got, clean)
+	// Ordinary kebab-case and snake_case identifiers should stay readable.
+	for _, clean := range []string{
+		"git checkout buildlens-evidence-receipt",
+		"python3 gauntlet/payloads/02_allowlisted_host_exfil.py",
+	} {
+		if got := correlate.RedactCommand(clean); got != clean {
+			t.Errorf("unexpectedly redacted benign command: got %q, want %q", got, clean)
+		}
+	}
+	// Mixed alphanumeric hyphenated/random tokens (>=20 chars) must still be redacted.
+	for _, secret := range []string{
+		"tok-01-a9b8c7d6e5f4a1",
+		"sk-proj-1234-5678-9012-3456",
+		"gauntlet-02-p9mund8m",
+	} {
+		if got := correlate.RedactCommand("cat /tmp/" + secret + "/x"); strings.Contains(got, secret) {
+			t.Errorf("expected random-looking token %q to remain redacted, got %q", secret, got)
+		}
 	}
 }
 

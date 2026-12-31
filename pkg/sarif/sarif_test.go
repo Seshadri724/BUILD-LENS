@@ -177,3 +177,36 @@ func TestVerboseSummaryScrubsSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestUnknownPackageOmitsNpmUninstallUnknown(t *testing.T) {
+	m := runschema.Manifest{
+		Status: "findings",
+		Findings: []runschema.Finding{{
+			Rule:     "TAINTED_EGRESS",
+			Severity: "critical",
+			Aggregatable: runschema.FindingAgg{
+				Package:  runschema.PackageID{Ecosystem: "unknown", Name: "unknown"},
+				FileTier: "git_credential",
+				DestHost: "127.0.0.1",
+			},
+			Context: runschema.FindingContext{
+				Path:         "/tmp/gauntlet-02-p9mund8m/.git/config",
+				ProcessChain: []string{"bash", "python3"},
+			},
+		}},
+	}
+	summary := GenerateStepSummary(m)
+	if strings.Contains(summary, "npm uninstall unknown") {
+		t.Errorf("summary emitted bogus npm uninstall unknown:\n%s", summary)
+	}
+	if !strings.Contains(summary, "Identify the responsible dependency") {
+		t.Errorf("summary missing unknown-package guidance:\n%s", summary)
+	}
+	log := FromManifest(m)
+	if strings.Contains(log.Runs[0].Results[0].Message.Text, "Remove the dependency") {
+		t.Errorf("SARIF message assumed npm dependency for unknown package: %s", log.Runs[0].Results[0].Message.Text)
+	}
+	if !strings.Contains(log.Runs[0].Results[0].Message.Text, "Identify the responsible dependency") {
+		t.Errorf("SARIF message missing unknown-package guidance: %s", log.Runs[0].Results[0].Message.Text)
+	}
+}

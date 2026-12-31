@@ -1,7 +1,7 @@
 # Postmortem 006 — `cp03-compare` `harden-runner-block` Timeout & UX/Redaction Bugs (`52949442154`)
 
 - **Date:** 2026-12-31
-- **Status:** Open (surfaced in Run [`52949442154`](https://github.com/Seshadri724/BUILD-LENS/actions/runs/52949442154), commit `bbcacff`)
+- **Status:** Fixed (pending live `cp03-compare` re-run; `cimon-action` SHA pin deferred pending approval to query Cycode's repo)
 - **Severity:** Low–Medium (benchmark completeness & summary UX)
 
 ## What Happened
@@ -27,11 +27,11 @@ During `cp03-compare #5` (`bbcacff`), 5 of 6 jobs succeeded (`build-agent`, `bas
 - No loss of detection accuracy or coverage on `buildlens` (`0` dropped events, `heartbeat_verified: true`).
 - Minor credibility drag on Finding 1's `Recommended Action: npm uninstall unknown`, `***` masking on benign filenames, and `Step: __self` — all important to tidy before sending live screenshots to external AppSec reviewers.
 
-## Remediation Checklist (Pending User Approval)
+## Remediation Checklist
 
-- [ ] Add `release-assets.githubusercontent.com:443` and `results-receiver.actions.githubusercontent.com:443` to `harden-runner-block` (plus lower `timeout-minutes: 4` so a future block stall fails fast).
-- [ ] Guard `pkg.IsUnknown()` in `pkg/sarif/sarif.go:327` to match `pkg/triage/narrative.go:131`.
-- [ ] Refine `isHighEntropyToken` in `pkg/correlate/correlate.go` (e.g., exempt readable snake_case words) and ensure annotation/summary redaction rules stay consistent.
-- [ ] Map `GITHUB_ACTION === '__self'` to `'buildlens'` (or `GITHUB_JOB`) in `action/main.js:89`.
-- [ ] Upgrade `cp03-compare.yml` loopback sim to TLS SNI + attributed package fixture so `ALLOWLISTED_HOST_EXFIL` is exercised identically to gauntlet `02`.
-- [ ] Pin `CycodeLabs/cimon-action` to a 40-char commit SHA before merging `pivot/v2-local-first` to `master`.
+- [x] Add `release-assets.githubusercontent.com:443` and `results-receiver.actions.githubusercontent.com:443` to `harden-runner-block`, lower job `timeout-minutes: 4`, and wrap `npm ci` in `timeout-minutes: 2` + `timeout 60`.
+- [x] Guard `pkg.IsUnknown()` in `pkg/sarif/sarif.go` (`RenderSummary` and `advice`) to match `pkg/triage/narrative.go:131`.
+- [x] Refine `isHighEntropyToken` in `pkg/correlate/correlate.go` via `isReadableIdentifier` (exempts readable kebab/snake_case phrases like `02_allowlisted_host_exfil` while keeping mixed alphanumeric tokens like `gauntlet-02-p9mund8m` redacted), and scrub `Path`, `ProcessChain`, and `Agent` in `cmd/bl-agent/main.go` workflow annotations for consistency.
+- [x] Map `GITHUB_ACTION === '__self'` to `GITHUB_JOB || 'buildlens'` in `action/main.js` (`resolveStepName`, unit-tested in `action/main.test.js`).
+- [x] Upgrade `cp03-compare.yml` loopback sim via `spike/fixtures/cp03-sim.sh` to TLS SNI `:443` (`api.github.com`) + `node_modules/gauntlet-allowlisted-pkg` so `ALLOWLISTED_HOST_EXFIL` is exercised identically to gauntlet `02` (with plain HTTP fallback).
+- [ ] Pin `CycodeLabs/cimon-action` to a 40-char commit SHA before merging `pivot/v2-local-first` to `master` *(deferred pending explicit approval to query Cycode's public repo)*.

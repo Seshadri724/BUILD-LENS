@@ -3,7 +3,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { verifyBinaryChecksum, createCanaryFiles } = require('./main');
+const { verifyBinaryChecksum, createCanaryFiles, resolveStepName } = require('./main');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'buildlens-main-test-'));
 try {
@@ -46,6 +46,12 @@ try {
     assert.ok(fs.existsSync(c));
     assert.match(fs.readFileSync(c, 'utf8'), /CANARY/);
   }
+
+  // 6. Step marker resolves GitHub's __self sentinel cleanly
+  assert.strictEqual(resolveStepName({ GITHUB_ACTION: '__self', GITHUB_JOB: 'buildlens' }), 'buildlens');
+  assert.strictEqual(resolveStepName({ GITHUB_ACTION: '__self' }), 'buildlens');
+  assert.strictEqual(resolveStepName({}), 'buildlens');
+  assert.strictEqual(resolveStepName({ GITHUB_ACTION: 'npm-ci', GITHUB_JOB: 'build' }), 'npm-ci');
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

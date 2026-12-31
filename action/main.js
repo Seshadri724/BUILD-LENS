@@ -54,6 +54,13 @@ function createCanaryFiles(runDir) {
   return [envCanary, sshCanary];
 }
 
+function resolveStepName(env = process.env) {
+  if (!env.GITHUB_ACTION || env.GITHUB_ACTION === '__self') {
+    return env.GITHUB_JOB || 'buildlens';
+  }
+  return env.GITHUB_ACTION;
+}
+
 function main() {
   console.log('BuildLens Agent initializing...');
   const actionPath = path.resolve(__dirname, '..');
@@ -86,7 +93,7 @@ function main() {
   const readyPath = `${eventsPath}.ready`;
   const heartbeatPath = path.join(runDir, 'agent.heartbeat');
   const stepMarkerPath = path.join(runDir, 'current-step');
-  fs.writeFileSync(stepMarkerPath, `${process.env.GITHUB_ACTION || 'buildlens'}\n`, { mode: 0o600 });
+  fs.writeFileSync(stepMarkerPath, `${resolveStepName(process.env)}\n`, { mode: 0o600 });
 
   saveState('RUN_DIR', runDir);
   saveState('EVENTS_PATH', eventsPath);
@@ -201,4 +208,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { verifyBinaryChecksum, createCanaryFiles, main };
+module.exports = { verifyBinaryChecksum, createCanaryFiles, resolveStepName, main };
