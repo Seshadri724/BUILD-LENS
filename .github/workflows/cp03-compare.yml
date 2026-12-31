@@ -15,7 +15,7 @@ name: cp03-compare
 
 on:
   push:
-    branches: [v2, v3]
+    branches: [v2, v3, pivot/v2-local-first]
     paths:
       - ".github/workflows/cp03-compare.yml"
       - "spike/fixtures/cp03-*/**"
@@ -28,6 +28,7 @@ permissions:
 jobs:
   build-agent:
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -63,6 +64,7 @@ jobs:
 
   baseline:
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -100,6 +102,7 @@ jobs:
   buildlens:
     needs: build-agent
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -149,6 +152,7 @@ jobs:
 
   harden-runner:
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - name: Harden-Runner (audit)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -194,6 +198,7 @@ jobs:
     # Host: api.github.com on loopback) is structurally outside host-only egress
     # allowlisting.
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - name: Harden-Runner (block with allowlist)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -243,13 +248,15 @@ jobs:
 
   cimon:
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - name: Cimon (detect mode)
-        # TODO: pin CycodeLabs/cimon-action to a full commit SHA before merge.
-        uses: CycodeLabs/cimon-action@main
+        # TODO: pin CycodeLabs/cimon-action to a full 40-char commit SHA before merging to master.
+        uses: CycodeLabs/cimon-action@v1
         with:
           prevent: false
           report-process-tree: true
+          apply-fs-events: true
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
