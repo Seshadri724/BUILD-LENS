@@ -305,6 +305,7 @@ jobs:
     name: Live eBPF Capture & Action Integration
     needs: build-linux-agent
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 
@@ -474,6 +475,7 @@ jobs:
 
       - name: Step D — Adversarial Evasion Gauntlet (informational)
         continue-on-error: true
+        timeout-minutes: 5
         run: |
           bash gauntlet/run.sh --agent ./bin/bl-agent --out-dir gauntlet-out
 

@@ -187,16 +187,22 @@ for entry in "${SCENARIOS[@]}"; do
   agent_log="$OUT_DIR/${id}_${name}.agent.log"
   rm -f "$events_path" "$events_path.ready" "$events_path.done" "$stats_path" "$manifest_path" "$agent_log"
 
-  sudo -n "$AGENT_BIN" record \
+  # Capture under a fresh session with a hard -duration safety net and closed
+  # stdin so a missed signal can never hang the runner.
+  setsid sudo -n "$AGENT_BIN" record \
+    -duration 20s \
     -out "$events_path" \
     -stats-out "$stats_path" \
-    -debug > "$agent_log" 2>&1 &
+    -debug </dev/null > "$agent_log" 2>&1 &
   agent_pid=$!
 
   ready=0
   for _ in $(seq 1 100); do
     if [ -f "$events_path.ready" ]; then
       ready=1
+      break
+    fi
+    if ! sudo -n kill -0 "$agent_pid" 2>/dev/null; then
       break
     fi
     sleep 0.1
@@ -209,24 +215,38 @@ for entry in "${SCENARIOS[@]}"; do
       mock_flag=1
     fi
     GAUNTLET_PORT="$PORT" GAUNTLET_MOCK_HOST_MAPPED="$mock_flag" \
-      "$runner" "$SCRIPT_DIR/$script" || payload_rc=$?
+      timeout 15 "$runner" "$SCRIPT_DIR/$script" </dev/null || payload_rc=$?
     sleep 0.3
   else
     payload_rc=124
     echo "  warning: bl-agent did not signal readiness for scenario $id" >&2
   fi
 
-  sudo -n kill -SIGINT -- "$agent_pid" 2>/dev/null || true
+  # Match Step A's process-group SIGINT, then escalate cleanly so we never
+  # block forever on wait if sudo/bl-agent fails to exit promptly.
+  sudo -n kill -SIGINT -- -"$agent_pid" 2>/dev/null || sudo -n kill -SIGINT -- "$agent_pid" 2>/dev/null || true
   for _ in $(seq 1 50); do
     if [ -f "$events_path.done" ]; then
       break
     fi
     sleep 0.1
   done
+  if [ ! -f "$events_path.done" ]; then
+    sudo -n kill -TERM -- -"$agent_pid" 2>/dev/null || sudo -n kill -TERM -- "$agent_pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+      if [ -f "$events_path.done" ] || ! sudo -n kill -0 "$agent_pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+  fi
+  if sudo -n kill -0 "$agent_pid" 2>/dev/null; then
+    sudo -n kill -KILL -- -"$agent_pid" 2>/dev/null || sudo -n kill -KILL -- "$agent_pid" 2>/dev/null || true
+  fi
   wait "$agent_pid" 2>/dev/null || true
 
   if [ -f "$events_path" ] && [ -f "$stats_path" ]; then
-    "$AGENT_BIN" score \
+    timeout 15 "$AGENT_BIN" score \
       -in "$events_path" \
       -stats "$stats_path" \
       -lockfile "$EMPTY_LOCKFILE" \
@@ -288,6 +308,7 @@ rec = {
 }
 print(json.dumps(rec))
 PY
+  echo "  -> scenario $id ($name) ready=$ready payload_rc=$payload_rc"
 done
 
 # Emit gauntlet-results.json and Markdown scoreboard.
