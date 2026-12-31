@@ -1,6 +1,7 @@
 # Release: push a tag like v0.1.0 and this workflow builds bl-agent for Linux amd64,
-# commits the binary onto a release-only commit (never onto a branch), moves the
-# version tag and the major tag (v0) to that commit, and publishes a GitHub release.
+# commits the binary (and its .sha256) onto a release-only commit (never onto a
+# branch), moves the version tag and the major tag to that commit, signs the
+# release artifacts with cosign keyless OIDC, and publishes a GitHub release.
 # Users pin the tag; the action finds action/bin/linux-amd64/bl-agent inside it.
 name: release
 
@@ -11,10 +12,11 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build-and-release:
-    name: Build, commit binary, publish release
+    name: Build, sign, commit binary, publish release
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
@@ -22,6 +24,9 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version: "1.23"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
 
       - name: Install BPF toolchain
         env:
@@ -48,17 +53,40 @@ jobs:
           go mod tidy
           (cd pkg/agent && go generate ./...)
 
-      - name: Test
-        run: go test ./pkg/attribution ./pkg/correlate ./pkg/agent ./cmd/bl-agent
-
-      - name: Build release binary
+      - name: Test all v2 packages and Linux agent
         run: |
+          go test \
+            ./pkg/attribution \
+            ./pkg/correlate \
+            ./pkg/policy \
+            ./pkg/sarif \
+            ./pkg/triage \
+            ./pkg/diff \
+            ./pkg/leastpriv \
+            ./pkg/otel \
+            ./pkg/receipt \
+            ./pkg/hunt \
+            ./pkg/agent \
+            ./cmd/bl-agent
+
+      - name: Build release binary and checksums
+        run: |
+          TAG="${GITHUB_REF_NAME}"
           mkdir -p dist action/bin/linux-amd64
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o dist/bl-agent-linux-amd64 ./cmd/bl-agent
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w -X main.Version=${TAG}" \
+            -o dist/bl-agent-linux-amd64 ./cmd/bl-agent
           cp dist/bl-agent-linux-amd64 action/bin/linux-amd64/bl-agent
           chmod +x action/bin/linux-amd64/bl-agent
+          (cd action/bin/linux-amd64 && sha256sum bl-agent > bl-agent.sha256)
           (cd dist && sha256sum bl-agent-linux-amd64 > bl-agent-linux-amd64.sha256)
-          cat dist/bl-agent-linux-amd64.sha256
+          (cd dist && sha256sum bl-agent-linux-amd64 > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Sign release artifacts with cosign keyless bundle
+        run: |
+          cosign sign-blob --yes --bundle dist/bl-agent-linux-amd64.bundle dist/bl-agent-linux-amd64
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.bundle dist/SHA256SUMS
 
       - name: Commit binary onto the release tag
         run: |
@@ -69,7 +97,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout --detach
           # bin/ is gitignored on branches; the binary only ever lives on release commits
-          git add -f action/bin/linux-amd64/bl-agent
+          git add -f action/bin/linux-amd64/bl-agent action/bin/linux-amd64/bl-agent.sha256
           git commit -m "release ${TAG}: prebuilt bl-agent (linux-amd64)" -m "sha256 ${SHA}" -m "built from $(git rev-parse --short HEAD~1)"
           git tag -fa "$TAG" -m "BuildLens ${TAG}"
           git tag -fa "$MAJOR" -m "BuildLens ${TAG}"
@@ -82,17 +110,26 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           SHA=$(cut -d' ' -f1 dist/bl-agent-linux-amd64.sha256)
           cat > notes.md <<EOF
-          Early preview. Add as the first step of a job:
+          BuildLens ${TAG}. Add as the first step of a job:
 
           \`\`\`yaml
           - uses: ${GITHUB_REPOSITORY}@${TAG}
           \`\`\`
 
-          The tag includes the prebuilt agent at \`action/bin/linux-amd64/bl-agent\`.
+          The tag includes the prebuilt agent at \`action/bin/linux-amd64/bl-agent\`
+          and its checksum at \`action/bin/linux-amd64/bl-agent.sha256\`.
           SHA-256: \`${SHA}\`
 
+          Release assets include \`SHA256SUMS\` and Sigstore cosign keyless bundles
+          (\`bl-agent-linux-amd64.bundle\`, \`SHA256SUMS.bundle\`).
+
           Needs a Linux x86-64 runner with kernel BTF and passwordless sudo (GitHub-hosted Ubuntu).
-          Otherwise it warns and exits 0. See the README for requirements and known limits.
+          Otherwise it warns and exits 0. See README.md and SECURITY.md for requirements and known limits.
           EOF
-          gh release create "$TAG" dist/bl-agent-linux-amd64 dist/bl-agent-linux-amd64.sha256 \
+          gh release create "$TAG" \
+            dist/bl-agent-linux-amd64 \
+            dist/bl-agent-linux-amd64.sha256 \
+            dist/SHA256SUMS \
+            dist/bl-agent-linux-amd64.bundle \
+            dist/SHA256SUMS.bundle \
             --title "BuildLens ${TAG}" --notes-file notes.md --prerelease --verify-tag

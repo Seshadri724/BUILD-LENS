@@ -1,0 +1,50 @@
+# Real-world False-Positive Validation Harness
+# Runs BuildLens across representative open-source projects (Next.js, pnpm, Python pip)
+# to measure false positives, package attribution coverage, and runtime overhead.
+name: fp-validation
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * 1" # Weekly Monday 04:00 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  validate-oss-repos:
+    name: Validate FP rate on ${{ matrix.repo }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: express-npm
+            repo: expressjs/express
+            install: npm ci
+            lockfile: package-lock.json
+          - name: axios-npm
+            repo: axios/axios
+            install: npm ci
+            lockfile: package-lock.json
+          - name: httpx-pip
+            repo: encode/httpx
+            install: pip install -e .
+            lockfile: requirements.txt
+    steps:
+      - name: Start BuildLens
+        uses: ./
+        with:
+          mode: audit
+          lockfile: ${{ matrix.lockfile }}
+          allow-hosts: "pypi.org,files.pythonhosted.org"
+
+      - name: Checkout target OSS repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ matrix.repo }}
+          path: target-repo
+
+      - name: Run build under BuildLens
+        working-directory: target-repo
+        run: ${{ matrix.install }}

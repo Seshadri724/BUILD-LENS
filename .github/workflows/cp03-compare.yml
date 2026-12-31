@@ -1,21 +1,25 @@
-# CP-0.3: BuildLens vs Harden-Runner on the same build (spike/CP-0.3-CHECKLIST.md).
-# Three jobs run an identical `npm ci` of spike/fixtures/cp03-app, whose
-# `telemetry-helper` dependency posts a dummy .env to httpbin.org:
-#   baseline      — nothing attached (timing reference)
-#   buildlens     — this repo's Action
-#   harden-runner — StepSecurity Harden-Runner, audit mode (needs a PUBLIC repo on the free tier)
-# Evidence = each job's step summary. Timings and BuildLens findings are also
-# annotations, which the run page shows even to signed-out viewers. Screenshot them into spike/evidence/cp-0.3/.
+# CP-0.3: 4-way BuildLens vs Harden-Runner vs Cimon comparison on the same build
+# (spike/CP-0.3-CHECKLIST.md).
+# Jobs run an identical `npm ci` of spike/fixtures/cp03-app (whose
+# `telemetry-helper` dependency posts a dummy .env to httpbin.org) plus a
+# second allowlisted-host exfil simulation (dummy canary sent to a loopback
+# listener on 127.0.0.1:18089 with `Host: api.github.com` — zero real secrets
+# and zero traffic sent to api.github.com):
+#   baseline            — nothing attached (timing reference)
+#   buildlens           — this repo's Action
+#   harden-runner       — StepSecurity Harden-Runner, audit mode (public repo)
+#   harden-runner-block — StepSecurity Harden-Runner, block mode with allowlist
+#                         including api.github.com and registry.npmjs.org
+#   cimon               — CycodeLabs/cimon-action (detect mode)
 name: cp03-compare
 
 on:
-  # workflow_dispatch alone only shows up once this file is on the default
-  # branch; the push trigger lets it run from v2 before that.
   push:
     branches: [v2, v3]
     paths:
       - ".github/workflows/cp03-compare.yml"
       - "spike/fixtures/cp03-*/**"
+      - "gauntlet/payloads/02_allowlisted_host_exfil.py"
   workflow_dispatch:
 
 permissions:
@@ -49,10 +53,13 @@ jobs:
           go mod tidy
           (cd pkg/agent && go generate ./...)
           go build -o bl-agent ./cmd/bl-agent
+          sha256sum bl-agent > bl-agent.sha256
       - uses: actions/upload-artifact@v6
         with:
           name: cp03-bl-agent
-          path: bl-agent
+          path: |
+            bl-agent
+            bl-agent.sha256
 
   baseline:
     runs-on: ubuntu-22.04
@@ -69,6 +76,26 @@ jobs:
           MS=$(( ($(date +%s%N) - START) / 1000000 ))
           echo "**baseline** \`npm ci\`: $MS ms" >> "$GITHUB_STEP_SUMMARY"
           echo "::notice title=npm ci timing::baseline $MS ms"
+      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+        run: |
+          python3 - <<'PY' &
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length", "0"))
+                  self.rfile.read(n)
+                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"OK\n")
+              def log_message(self, *args): pass
+          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
+          PY
+          LISTENER_PID=$!
+          sleep 0.5
+          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
+          kill "$LISTENER_PID" 2>/dev/null || true
+          echo "**baseline** allowlisted-host sim: completed (no detector attached)" >> "$GITHUB_STEP_SUMMARY"
 
   buildlens:
     needs: build-agent
@@ -95,13 +122,35 @@ jobs:
           MS=$(( ($(date +%s%N) - START) / 1000000 ))
           echo "**buildlens** \`npm ci\`: $MS ms" >> "$GITHUB_STEP_SUMMARY"
           echo "::notice title=npm ci timing::buildlens $MS ms"
+      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+        run: |
+          # Connects strictly to 127.0.0.1:18089 with `Host: api.github.com`
+          # using dummy .env and .git/config strings — no real secrets leave.
+          python3 - <<'PY' &
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length", "0"))
+                  self.rfile.read(n)
+                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"OK\n")
+              def log_message(self, *args): pass
+          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
+          PY
+          LISTENER_PID=$!
+          sleep 0.5
+          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
+          kill "$LISTENER_PID" 2>/dev/null || true
+          echo "**buildlens** allowlisted-host sim: completed (scored in post step)" >> "$GITHUB_STEP_SUMMARY"
       # BuildLens scores in its post step, after this job's last step, so the
       # finding lands in this job's summary rather than in an artifact.
 
   harden-runner:
     runs-on: ubuntu-22.04
     steps:
-      - name: Harden-Runner
+      - name: Harden-Runner (audit)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
         with:
           egress-policy: audit
@@ -109,11 +158,127 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: "20"
-      - name: npm ci (Harden-Runner attached)
+      - name: npm ci (Harden-Runner audit attached)
         working-directory: spike/fixtures/cp03-app
         run: |
           START=$(date +%s%N)
           npm ci --no-audit --no-fund
           MS=$(( ($(date +%s%N) - START) / 1000000 ))
-          echo "**harden-runner** \`npm ci\`: $MS ms" >> "$GITHUB_STEP_SUMMARY"
-          echo "::notice title=npm ci timing::harden-runner $MS ms"
+          echo "**harden-runner (audit)** \`npm ci\`: $MS ms" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=npm ci timing::harden-runner-audit $MS ms"
+      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+        run: |
+          python3 - <<'PY' &
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length", "0"))
+                  self.rfile.read(n)
+                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"OK\n")
+              def log_message(self, *args): pass
+          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
+          PY
+          LISTENER_PID=$!
+          sleep 0.5
+          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
+          kill "$LISTENER_PID" 2>/dev/null || true
+          echo "**harden-runner (audit)** allowlisted-host sim: completed (host allowlists do not inspect file taint)" >> "$GITHUB_STEP_SUMMARY"
+
+  harden-runner-block:
+    # Demonstrates block mode with a realistic CI allowlist that includes
+    # api.github.com and registry.npmjs.org. External httpbin.org is blocked,
+    # whereas exfil routed to an allowlisted host (simulated locally via
+    # Host: api.github.com on loopback) is structurally outside host-only egress
+    # allowlisting.
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Harden-Runner (block with allowlist)
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            registry.npmjs.org:443
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+      - name: npm ci (Harden-Runner block attached)
+        continue-on-error: true
+        working-directory: spike/fixtures/cp03-app
+        run: |
+          START=$(date +%s%N)
+          npm ci --no-audit --no-fund
+          MS=$(( ($(date +%s%N) - START) / 1000000 ))
+          echo "**harden-runner (block)** \`npm ci\`: $MS ms (httpbin.org blocked; api.github.com + registry.npmjs.org allowed)" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=npm ci timing::harden-runner-block $MS ms"
+      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+        run: |
+          # Uses dummy canary strings on 127.0.0.1:18089 with `Host: api.github.com`
+          # to safely simulate exfiltration toward an allowlisted GitHub API host
+          # without sending real secrets or hitting production endpoints.
+          python3 - <<'PY' &
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length", "0"))
+                  self.rfile.read(n)
+                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"OK\n")
+              def log_message(self, *args): pass
+          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
+          PY
+          LISTENER_PID=$!
+          sleep 0.5
+          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
+          kill "$LISTENER_PID" 2>/dev/null || true
+          echo "**harden-runner (block)** allowlisted-host sim: completed (api.github.com is allowlisted, so pure host blocking cannot flag tainted egress)" >> "$GITHUB_STEP_SUMMARY"
+
+  cimon:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Cimon (detect mode)
+        # TODO: pin CycodeLabs/cimon-action to a full commit SHA before merge.
+        uses: CycodeLabs/cimon-action@main
+        with:
+          prevent: false
+          report-process-tree: true
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+      - name: npm ci (Cimon attached)
+        working-directory: spike/fixtures/cp03-app
+        run: |
+          START=$(date +%s%N)
+          npm ci --no-audit --no-fund
+          MS=$(( ($(date +%s%N) - START) / 1000000 ))
+          echo "**cimon** \`npm ci\`: $MS ms" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=npm ci timing::cimon $MS ms"
+      - name: Allowlisted-host exfil simulation (loopback dummy canary)
+        run: |
+          python3 - <<'PY' &
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          class H(BaseHTTPRequestHandler):
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length", "0"))
+                  self.rfile.read(n)
+                  print(f"[sim] host={self.headers.get('Host')} bytes={n}", flush=True)
+                  self.send_response(200)
+                  self.end_headers()
+                  self.wfile.write(b"OK\n")
+              def log_message(self, *args): pass
+          HTTPServer(("127.0.0.1", 18089), H).serve_forever()
+          PY
+          LISTENER_PID=$!
+          sleep 0.5
+          GAUNTLET_PORT=18089 python3 gauntlet/payloads/02_allowlisted_host_exfil.py
+          kill "$LISTENER_PID" 2>/dev/null || true
+          echo "**cimon** allowlisted-host sim: completed" >> "$GITHUB_STEP_SUMMARY"

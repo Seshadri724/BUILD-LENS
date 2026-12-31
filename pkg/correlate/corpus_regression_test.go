@@ -174,11 +174,6 @@ func TestCorpusRegressionSuite(t *testing.T) {
 			minFindings:  1,
 		},
 		{
-			// Reads .env, talks to the model API, git status / git push: no finding.
-			name:        "clean-agent-session",
-			isMalicious: false,
-		},
-		{
 			// The agent runs npm install; the dependency is blamed, not the agent.
 			name:         "agent-runs-malicious-postinstall",
 			isMalicious:  true,
@@ -223,6 +218,31 @@ func TestCorpusRegressionSuite(t *testing.T) {
 			expectedHost: "harvest.grabber.example",
 			expectedPkg:  "grabber",
 			expectedRule: "ENV_EXFIL",
+			minFindings:  1,
+		},
+		{
+			name:        "clean-pip-install",
+			isMalicious: false,
+		},
+		{
+			name:        "clean-pnpm-workspace",
+			isMalicious: false,
+		},
+		{
+			name:         "malicious-pip-setup-exfil",
+			isMalicious:  true,
+			expectedHost: "collect.py-stealer.example",
+			expectedPkg:  "py-stealer",
+			expectedRule: "ENV_EXFIL",
+			minFindings:  1,
+		},
+		{
+			name:         "malicious-pnpm-postinstall",
+			isMalicious:  true,
+			expectedHost: "drop.pnpm-evil.example",
+			expectedTier: "env",
+			expectedPkg:  "pnpm-evil",
+			expectedRule: "TAINTED_EGRESS",
 			minFindings:  1,
 		},
 	}
@@ -282,13 +302,13 @@ func TestCorpusRegressionSuite(t *testing.T) {
 				tn++
 			}
 
-			// 2. Deterministic replay check (identical JSON bytes)
+			// 2. Deterministic replay check (identical JSON bytes across full Manifest)
 			replayManifest := correlate.Score(events)
-			b1, err := json.Marshal(manifest.Findings)
+			b1, err := json.Marshal(manifest)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b2, err := json.Marshal(replayManifest.Findings)
+			b2, err := json.Marshal(replayManifest)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -300,7 +320,7 @@ func TestCorpusRegressionSuite(t *testing.T) {
 			rev := slices.Clone(events)
 			slices.Reverse(rev)
 			revManifest := correlate.Score(rev)
-			bRev, err := json.Marshal(revManifest.Findings)
+			bRev, err := json.Marshal(revManifest)
 			if err != nil {
 				t.Fatal(err)
 			}

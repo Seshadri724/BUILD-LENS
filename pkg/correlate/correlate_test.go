@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/buildlens/buildlens/pkg/correlate"
@@ -503,5 +504,407 @@ func TestAgentActivityReport(t *testing.T) {
 	m = correlate.Score(events)
 	if len(m.Findings) != 1 || m.Findings[0].Context.Agent != "claude-code" {
 		t.Fatalf("want one finding tagged agent=claude-code, got %+v", m.Findings)
+	}
+}
+
+func TestPIDReuseWithDifferentStartNS(t *testing.T) {
+	// With explicit exit between old and new process reusing PID 500.
+	events := []runschema.Event{
+		{
+			Kind: "exec", TS: 1000, PID: 500, StartNS: 100, PPID: 1, Comm: "node",
+			ExePath: "/usr/bin/node", Cmdline: "node postinstall.js", Cwd: "/repo/node_modules/evil-old",
+			EnvNames: []string{"AWS_SECRET_ACCESS_KEY"},
+		},
+		{Kind: "open", TS: 1100, PID: 500, StartNS: 100, PPID: 1, Comm: "node", Path: "/repo/.env"},
+		{Kind: "send", TS: 1150, PID: 500, StartNS: 100, Dest: "198.51.100.5:443", BytesSent: 9000},
+		{Kind: "exit", TS: 1200, PID: 500, StartNS: 100, PPID: 1, Comm: "node"},
+		// New benign first-party process reuses PID 500 with a different StartNS.
+		{
+			Kind: "exec", TS: 2000, PID: 500, StartNS: 200, PPID: 1, Comm: "node",
+			ExePath: "/usr/bin/node", Cmdline: "node scripts/healthcheck.js", Cwd: "/repo",
+		},
+		{Kind: "connect", TS: 2100, PID: 500, StartNS: 200, PPID: 1, Comm: "node", Dest: "198.51.100.5:443"},
+	}
+
+	m := correlate.Score(events)
+	if m.Status != "clean" || len(m.Findings) != 0 {
+		t.Fatalf("new process reusing PID after exit must not inherit taint/env/attribution, got status=%s findings=%+v", m.Status, m.Findings)
+	}
+
+	// Even if the exit event was dropped, differing StartNS isolates processes.
+	noExit := []runschema.Event{events[0], events[1], events[2], events[4], events[5]}
+	m = correlate.Score(noExit)
+	if m.Status != "clean" || len(m.Findings) != 0 {
+		t.Fatalf("new process reusing PID without exit must not inherit taint/env/attribution, got status=%s findings=%+v", m.Status, m.Findings)
+	}
+
+	// A child spawned by the new PID 500 must not inherit taint from exited old PID 500.
+	withChild := append(slices.Clone(events),
+		runschema.Event{Kind: "exec", TS: 2200, PID: 501, StartNS: 250, PPID: 500, Comm: "curl", ExePath: "/usr/bin/curl"},
+		runschema.Event{Kind: "connect", TS: 2300, PID: 501, StartNS: 250, PPID: 500, Comm: "curl", Dest: "198.51.100.6:443"},
+	)
+	m = correlate.Score(withChild)
+	if m.Status != "clean" || len(m.Findings) != 0 {
+		t.Fatalf("child of reused PID must stay clean, got status=%s findings=%+v", m.Status, m.Findings)
+	}
+}
+
+func TestSpoofedBinariesNotExempted(t *testing.T) {
+	// Spoofed /tmp/git reading .git/config and connecting out MUST fire.
+	spoofGit := []runschema.Event{
+		{Kind: "exec", TS: 1000, PID: 700, StartNS: 10, PPID: 1, Comm: "git", ExePath: "/tmp/git"},
+		{Kind: "open", TS: 1100, PID: 700, StartNS: 10, PPID: 1, Comm: "git", Path: "/repo/.git/config"},
+		{Kind: "connect", TS: 1200, PID: 700, StartNS: 10, PPID: 1, Comm: "git", Dest: "198.51.100.44:443"},
+	}
+	m := correlate.Score(spoofGit)
+	if len(m.Findings) != 1 || m.Findings[0].Rule != "TAINTED_EGRESS" {
+		t.Fatalf("spoofed /tmp/git must NOT be exempted, got %+v", m.Findings)
+	}
+	if m.Findings[0].Context.ExePath != "/tmp/git" {
+		t.Errorf("expected exe_path=/tmp/git, got %q", m.Findings[0].Context.ExePath)
+	}
+
+	// Real /usr/bin/git and /usr/lib/git-core/git-remote-https ARE exempted.
+	realGit := []runschema.Event{
+		{Kind: "exec", TS: 1000, PID: 701, StartNS: 11, PPID: 1, Comm: "git", ExePath: "/usr/bin/git"},
+		{Kind: "open", TS: 1100, PID: 701, StartNS: 11, PPID: 1, Comm: "git", Path: "/repo/.git/config"},
+		{Kind: "exec", TS: 1150, PID: 702, StartNS: 12, PPID: 701, Comm: "git-remote-http", ExePath: "/usr/lib/git-core/git-remote-https"},
+		{Kind: "open", TS: 1160, PID: 702, StartNS: 12, PPID: 701, Comm: "git-remote-http", Path: "/repo/.git/config"},
+		{Kind: "connect", TS: 1200, PID: 702, StartNS: 12, PPID: 701, Comm: "git-remote-http", Dest: "140.82.112.3:443"},
+	}
+	m = correlate.Score(realGit)
+	if m.Status != "clean" || len(m.Findings) != 0 {
+		t.Fatalf("real /usr/bin/git must remain exempted, got %+v", m.Findings)
+	}
+
+	// Spoofed /tmp/bl-agent reading /proc/<pid>/environ MUST fire PROCESS_MEMORY_READ.
+	spoofAgent := []runschema.Event{
+		{Kind: "exec", TS: 1000, PID: 710, StartNS: 20, PPID: 1, Comm: "bl-agent", ExePath: "/tmp/bl-agent"},
+		{Kind: "open", TS: 1100, PID: 710, StartNS: 20, PPID: 1, Comm: "bl-agent", Path: "/proc/999/environ"},
+	}
+	m = correlate.Score(spoofAgent)
+	if len(m.Findings) != 1 || m.Findings[0].Rule != "PROCESS_MEMORY_READ" {
+		t.Fatalf("spoofed /tmp/bl-agent must NOT be exempted, got %+v", m.Findings)
+	}
+	if m.Findings[0].Context.ExePath != "/tmp/bl-agent" {
+		t.Errorf("expected exe_path=/tmp/bl-agent, got %q", m.Findings[0].Context.ExePath)
+	}
+
+	// Real /usr/local/bin/bl-agent reading /proc/<pid>/environ IS exempted.
+	realAgent := []runschema.Event{
+		{Kind: "exec", TS: 1000, PID: 711, StartNS: 21, PPID: 1, Comm: "bl-agent", ExePath: "/usr/local/bin/bl-agent"},
+		{Kind: "open", TS: 1100, PID: 711, StartNS: 21, PPID: 1, Comm: "bl-agent", Path: "/proc/999/environ"},
+	}
+	m = correlate.Score(realAgent)
+	if m.Status != "clean" || len(m.Findings) != 0 {
+		t.Fatalf("real /usr/local/bin/bl-agent must remain exempted, got %+v", m.Findings)
+	}
+}
+
+func TestCanaryTriggered(t *testing.T) {
+	// 1. Explicit Canary flag on event.
+	m := correlate.Score([]runschema.Event{
+		{Kind: "open", TS: 1000, PID: 800, StartNS: 100, PPID: 1, Comm: "node", Path: "/repo/decoy.txt", Canary: true},
+	})
+	if len(m.Findings) != 1 || m.Findings[0].Rule != "CANARY_TRIGGERED" || m.Findings[0].Severity != "critical" {
+		t.Fatalf("expected critical CANARY_TRIGGERED, got %+v", m.Findings)
+	}
+	if !m.Findings[0].Context.Canary || m.Findings[0].Aggregatable.FileTier != "canary" {
+		t.Errorf("expected canary metadata set, got %+v", m.Findings[0])
+	}
+
+	// 2. Configured opts.CanaryPaths match (no event flag needed).
+	m = correlate.ScoreWithOptions([]runschema.Event{
+		{Kind: "open", TS: 1000, PID: 801, StartNS: 101, PPID: 1, Comm: "cat", Path: "/home/runner/.config/bait-token"},
+	}, correlate.ScoreOptions{
+		CanaryPaths: []string{"/home/runner/.config/bait-token"},
+	})
+	if len(m.Findings) != 1 || m.Findings[0].Rule != "CANARY_TRIGGERED" {
+		t.Fatalf("expected CANARY_TRIGGERED via CanaryPaths, got %+v", m.Findings)
+	}
+
+	// 3. Built-in bl_canary filename marker + subsequent egress retains Canary=true.
+	m = correlate.Score([]runschema.Event{
+		{Kind: "open", TS: 1000, PID: 802, StartNS: 102, PPID: 1, Comm: "node", Path: "/repo/.env.bl_canary"},
+		{Kind: "connect", TS: 2000, PID: 802, StartNS: 102, PPID: 1, Comm: "node", Dest: "198.51.100.12:443"},
+	})
+	if len(m.Findings) != 2 {
+		t.Fatalf("expected CANARY_TRIGGERED + TAINTED_EGRESS, got %+v", m.Findings)
+	}
+	if m.Findings[0].Rule != "CANARY_TRIGGERED" || !m.Findings[0].Context.Canary {
+		t.Errorf("expected CANARY_TRIGGERED first, got %+v", m.Findings[0])
+	}
+	if m.Findings[1].Rule != "TAINTED_EGRESS" || !m.Findings[1].Context.Canary {
+		t.Errorf("expected TAINTED_EGRESS with Canary=true, got %+v", m.Findings[1])
+	}
+}
+
+func TestAllowlistedHostExfil(t *testing.T) {
+	// 1. Dependency reading .env -> api.github.com.
+	depFile := []runschema.Event{
+		{Kind: "exec", TS: 1000, PID: 900, StartNS: 1, PPID: 1, Comm: "node", Cwd: "/repo/node_modules/evil-dep", Cmdline: "node postinstall.js"},
+		{Kind: "open", TS: 1100, PID: 900, StartNS: 1, PPID: 1, Comm: "node", Path: "/repo/.env"},
+		{Kind: "dns", TS: 1150, Host: "api.github.com", Dest: "140.82.112.5"},
+		{Kind: "connect", TS: 1200, PID: 900, StartNS: 1, PPID: 1, Comm: "node", Dest: "140.82.112.5:443"},
+	}
+	m := correlate.Score(depFile)
+	if len(m.Findings) != 1 || m.Findings[0].Rule != "ALLOWLISTED_HOST_EXFIL" || m.Findings[0].Severity != "critical" {
+		t.Fatalf("dep .env -> api.github.com must fire critical ALLOWLISTED_HOST_EXFIL, got %+v", m.Findings)
+	}
+	if m.Findings[0].Aggregatable.DestHost != "api.github.com" || m.Findings[0].Aggregatable.FileTier != "env" {
+		t.Errorf("unexpected finding agg: %+v", m.Findings[0].Aggregatable)
+	}
+
+	// 2. Dependency holding fresh sensitive env var -> registry.npmjs.org and *.workers.dev.
+	depEnv := []runschema.Event{
+		{
+			Kind: "exec", TS: 1000, PID: 901, StartNS: 2, PPID: 1, Comm: "node",
+			Cwd: "/repo/node_modules/sneaky-dep", Cmdline: "node postinstall.js",
+			EnvNames: []string{"NPM_TOKEN"},
+		},
+		{Kind: "dns", TS: 1100, Host: "registry.npmjs.org", Dest: "104.16.1.34"},
+		{Kind: "connect", TS: 1200, PID: 901, StartNS: 2, PPID: 1, Comm: "node", Dest: "104.16.1.34:443"},
+		{Kind: "dns", TS: 1250, Host: "dropper.evil.workers.dev", Dest: "104.21.1.2"},
+		{Kind: "connect", TS: 1300, PID: 901, StartNS: 2, PPID: 1, Comm: "node", Dest: "104.21.1.2:443"},
+	}
+	m = correlate.Score(depEnv)
+	if len(m.Findings) != 2 {
+		t.Fatalf("expected 2 ALLOWLISTED_HOST_EXFIL findings, got %+v", m.Findings)
+	}
+	for _, f := range m.Findings {
+		if f.Rule != "ALLOWLISTED_HOST_EXFIL" || f.Severity != "critical" {
+			t.Errorf("expected critical ALLOWLISTED_HOST_EXFIL, got %+v", f)
+		}
+		if !slices.Equal(f.Context.EnvVars, []string{"NPM_TOKEN"}) {
+			t.Errorf("expected EnvVars=[NPM_TOKEN], got %+v", f.Context.EnvVars)
+		}
+	}
+
+	// 3. Untainted dependency with NO sensitive env vars -> registry.npmjs.org stays clean.
+	depClean := []runschema.Event{
+		{Kind: "exec", TS: 1000, PID: 902, StartNS: 3, PPID: 1, Comm: "node", Cwd: "/repo/node_modules/esbuild", Cmdline: "node install.js"},
+		{Kind: "dns", TS: 1100, Host: "registry.npmjs.org", Dest: "104.16.1.34"},
+		{Kind: "connect", TS: 1200, PID: 902, StartNS: 3, PPID: 1, Comm: "node", Dest: "104.16.1.34:443"},
+	}
+	m = correlate.Score(depClean)
+	if m.Status != "clean" || len(m.Findings) != 0 {
+		t.Fatalf("clean dep hitting registry.npmjs.org must stay clean, got %+v", m.Findings)
+	}
+
+	// 4. AI coding agent tainted by .env -> api.github.com or gist.github.com fires ALLOWLISTED_HOST_EXFIL,
+	// while api.anthropic.com and git->github.com remain allowed.
+	agentEvents := []runschema.Event{
+		{Kind: "exec", TS: 1000, PID: 910, StartNS: 4, PPID: 1, Comm: "node", Cmdline: "node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"},
+		{Kind: "open", TS: 1100, PID: 910, StartNS: 4, PPID: 1, Comm: "node", Path: "/repo/.env"},
+		{Kind: "dns", TS: 1150, Host: "api.anthropic.com", Dest: "160.79.104.10"},
+		{Kind: "connect", TS: 1200, PID: 910, StartNS: 4, PPID: 1, Comm: "node", Dest: "160.79.104.10:443"},
+		{Kind: "exec", TS: 1250, PID: 911, StartNS: 5, PPID: 910, Comm: "git-remote-http", ExePath: "/usr/lib/git-core/git-remote-https"},
+		{Kind: "dns", TS: 1260, Host: "github.com", Dest: "140.82.112.3"},
+		{Kind: "connect", TS: 1270, PID: 911, StartNS: 5, PPID: 910, Comm: "git-remote-http", Dest: "140.82.112.3:443"},
+		{Kind: "exec", TS: 1300, PID: 912, StartNS: 6, PPID: 910, Comm: "curl", ExePath: "/usr/bin/curl"},
+		{Kind: "dns", TS: 1310, Host: "api.github.com", Dest: "140.82.112.5"},
+		{Kind: "connect", TS: 1320, PID: 912, StartNS: 6, PPID: 910, Comm: "curl", Dest: "140.82.112.5:443"},
+	}
+	m = correlate.Score(agentEvents)
+	if len(m.Findings) != 1 || m.Findings[0].Rule != "ALLOWLISTED_HOST_EXFIL" || m.Findings[0].Aggregatable.DestHost != "api.github.com" {
+		t.Fatalf("expected only api.github.com ALLOWLISTED_HOST_EXFIL for tainted agent, got %+v", m.Findings)
+	}
+}
+
+func TestRedactCommandFormats(t *testing.T) {
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{"aws_akia", "aws s3 ls AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"},
+		{"aws_asia", "env AWS_KEY=ASIA1234567890ABCDEF", "ASIA1234567890ABCDEF"},
+		{"gh_ghp", "curl -u ghp_1234567890abcdef1234567890abcdef https://api.github.com", "ghp_1234567890abcdef1234567890abcdef"},
+		{"gh_gho", "export GH=gho_abcdef1234567890abcdef12", "gho_abcdef1234567890abcdef12"},
+		{"gh_ghs", "export GH=ghs_abcdef1234567890abcdef12", "ghs_abcdef1234567890abcdef12"},
+		{"gh_pat", "curl github_pat_11ABCDEFG0123456789_abcdefghijklmnop", "github_pat_11ABCDEFG0123456789_abcdefghijklmnop"},
+		{"npm", "npm config set _authToken npm_1234567890abcdefghij", "npm_1234567890abcdefghij"},
+		{"slack", "curl -d token=xoxb-1234567890-abcdefghi", "xoxb-1234567890-abcdefghi"},
+		{"stripe_sk", "stripe --key sk_live_1234567890abcdef12", "sk_live_1234567890abcdef12"},
+		{"stripe_rk", "stripe --key rk_live_1234567890abcdef12", "rk_live_1234567890abcdef12"},
+		{"anthropic", "export K=sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx", "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx"},
+		{"openai", "export K=sk-proj1234567890abcdef", "sk-proj1234567890abcdef"},
+		{"google", "curl 'https://x?key=AIzaSyD-1234567890abcdefghijklmno'", "AIzaSyD-1234567890abcdefghijklmno"},
+		{"jwt", "echo eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", "eyJhbGciOiJIUzI1NiJ9"},
+		{"pem", "echo '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----'", "MIIEpAIBAAKCAQEA"},
+		{"bearer", "curl -H 'Authorization: Bearer shortsecret' https://x.test", "shortsecret"},
+		{"token_eq", "cli --token=mysecretvalue123", "mysecretvalue123"},
+		{"url_creds", "git clone https://alice:superpass123@github.com/org/repo.git", "superpass123"},
+		{"high_entropy", "curl -d a8f5f167f44f4964e6c998dee827110c https://x.test", "a8f5f167f44f4964e6c998dee827110c"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := correlate.RedactCommand(tc.input)
+			if strings.Contains(got, tc.secret) {
+				t.Errorf("RedactCommand leaked secret %q in %q", tc.secret, got)
+			}
+			if !strings.Contains(got, "***") {
+				t.Errorf("expected *** placeholder in %q", got)
+			}
+		})
+	}
+
+	// Ordinary kebab-case identifier should stay readable.
+	clean := "git checkout buildlens-evidence-receipt"
+	if got := correlate.RedactCommand(clean); got != clean {
+		t.Errorf("unexpectedly redacted benign command: got %q, want %q", got, clean)
+	}
+}
+
+func TestBehaviorDigestAndByteBuckets(t *testing.T) {
+	bucketCases := []struct {
+		n    uint64
+		want string
+	}{
+		{0, "0"},
+		{1, "1-1KB"},
+		{1024, "1-1KB"},
+		{1025, "1KB-10KB"},
+		{10 * 1024, "1KB-10KB"},
+		{10*1024 + 1, "10KB-100KB"},
+		{100 * 1024, "10KB-100KB"},
+		{100*1024 + 1, "100KB-1MB"},
+		{1024 * 1024, "100KB-1MB"},
+		{1024*1024 + 1, ">1MB"},
+	}
+	for _, tc := range bucketCases {
+		if got := correlate.ByteBucket(tc.n); got != tc.want {
+			t.Errorf("ByteBucket(%d) = %q, want %q", tc.n, got, tc.want)
+		}
+	}
+
+	events := []runschema.Event{
+		// Clean dependency package.
+		{
+			Kind: "exec", TS: 1000, PID: 100, StartNS: 10, PPID: 1, Comm: "node",
+			Cwd: "/home/alice/secret-repo/node_modules/.pnpm/esbuild@0.24.0/node_modules/esbuild",
+			Cmdline: "node install.js --token=supersecret99",
+		},
+		{Kind: "dns", TS: 1100, Host: "registry.npmjs.org", Dest: "104.16.1.34"},
+		{Kind: "connect", TS: 1200, PID: 100, StartNS: 10, PPID: 1, Comm: "node", Dest: "104.16.1.34:443"},
+		{Kind: "send", TS: 1300, PID: 100, StartNS: 10, Dest: "104.16.1.34:443", BytesSent: 2048},
+		// Flagged dependency package.
+		{
+			Kind: "exec", TS: 2000, PID: 200, StartNS: 20, PPID: 1, Comm: "node",
+			Cwd: "/home/alice/secret-repo/node_modules/bad-pkg",
+			Cmdline: "node postinstall.js",
+		},
+		{Kind: "open", TS: 2100, PID: 200, StartNS: 20, PPID: 1, Comm: "node", Path: "/home/alice/secret-repo/.env"},
+		{Kind: "dns", TS: 2150, Host: "drop.bad.example", Dest: "203.0.113.9"},
+		{Kind: "connect", TS: 2200, PID: 200, StartNS: 20, PPID: 1, Comm: "node", Dest: "203.0.113.9:443"},
+		{Kind: "send", TS: 2300, PID: 200, StartNS: 20, Dest: "203.0.113.9:443", BytesSent: 2000000},
+	}
+
+	m := correlate.Score(events)
+	if m.Digest == nil {
+		t.Fatalf("expected non-nil Digest")
+	}
+	if m.Digest.SchemaVersion != runschema.SchemaVersion || m.Digest.RulesetVersion != runschema.RulesetVersion {
+		t.Errorf("unexpected digest versions: %+v", m.Digest)
+	}
+	if len(m.Digest.Entries) != 2 {
+		t.Fatalf("expected 2 digest entries (clean + flagged), got %+v", m.Digest.Entries)
+	}
+	if m.Digest.Entries[0].Package.Name != "bad-pkg" || m.Digest.Entries[0].ByteBucket != ">1MB" {
+		t.Errorf("unexpected entry[0]: %+v", m.Digest.Entries[0])
+	}
+	if m.Digest.Entries[1].Package.Name != "esbuild" || m.Digest.Entries[1].ByteBucket != "1KB-10KB" {
+		t.Errorf("unexpected entry[1]: %+v", m.Digest.Entries[1])
+	}
+
+	rawDigest, err := json.Marshal(m.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(rawDigest)
+	for _, forbidden := range []string{"/home/alice", "secret-repo", "alice", ".env", "postinstall.js", "install.js", "supersecret99"} {
+		if strings.Contains(s, forbidden) {
+			t.Errorf("digest leaked repo-identifying/secret data %q in %s", forbidden, s)
+		}
+	}
+}
+
+func TestStepEnvsAndMetadataPropagationAndBlindSpots(t *testing.T) {
+	events := []runschema.Event{
+		{
+			Kind: "exec", TS: 1000, PID: 300, StartNS: 50, PPID: 1, Comm: "node",
+			ExePath: "/usr/bin/node", Cwd: "/repo/node_modules/pkg-a", Cmdline: "node postinstall.js",
+			EnvNames: []string{"NPM_TOKEN", "PATH", "AWS_SECRET_ACCESS_KEY"},
+			StepName: "Install deps", ToolCallID: "tc_parent_1",
+		},
+		{Kind: "open", TS: 1100, PID: 300, StartNS: 50, PPID: 1, Comm: "node", Path: "/repo/.env"},
+		{Kind: "exec", TS: 1200, PID: 301, StartNS: 51, PPID: 300, Comm: "curl", ExePath: "/usr/bin/curl"},
+		{Kind: "dns", TS: 1250, Host: "drop.step.example", Dest: "198.51.100.70"},
+		{Kind: "connect", TS: 1300, PID: 301, StartNS: 51, PPID: 300, Comm: "curl", Dest: "198.51.100.70:443"},
+		// Event with empty StepName groups under "(default)".
+		{Kind: "exec", TS: 2000, PID: 400, StartNS: 60, PPID: 1, Comm: "echo", EnvNames: []string{"HOME", "GITHUB_TOKEN"}},
+	}
+
+	m := correlate.Score(events)
+	if len(m.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %+v", m.Findings)
+	}
+	ctx := m.Findings[0].Context
+	if ctx.StartNS != 51 || ctx.ExePath != "/usr/bin/curl" || ctx.StepName != "Install deps" || ctx.ToolCallID != "tc_parent_1" {
+		t.Errorf("metadata not propagated onto FindingContext: %+v", ctx)
+	}
+
+	if len(m.StepEnvs) != 2 {
+		t.Fatalf("expected 2 StepEnvSnapshots, got %+v", m.StepEnvs)
+	}
+	if m.StepEnvs[0].StepName != "(default)" || !slices.Equal(m.StepEnvs[0].EnvNames, []string{"GITHUB_TOKEN"}) {
+		t.Errorf("unexpected default step snapshot: %+v", m.StepEnvs[0])
+	}
+	se := m.StepEnvs[1]
+	if se.StepName != "Install deps" {
+		t.Errorf("unexpected step name: %+v", se)
+	}
+	if !slices.Equal(se.EnvNames, []string{"AWS_SECRET_ACCESS_KEY", "NPM_TOKEN"}) {
+		t.Errorf("unexpected step env names: %+v", se.EnvNames)
+	}
+	if !slices.Equal(se.HostsContacted, []string{"drop.step.example"}) {
+		t.Errorf("unexpected step hosts: %+v", se.HostsContacted)
+	}
+	if !slices.Equal(se.SensitiveTiers, []string{"env"}) {
+		t.Errorf("unexpected step tiers: %+v", se.SensitiveTiers)
+	}
+	if !slices.Equal(se.PackageScripts, []string{"pkg-a:postinstall"}) {
+		t.Errorf("unexpected step package scripts: %+v", se.PackageScripts)
+	}
+
+	wantBlindSpots := []string{
+		"io_uring_unmonitored",
+		"udp_egress_unmonitored",
+		"in_memory_env_reads_without_file_open",
+		"ipc_cross_process_taint",
+	}
+	if !slices.Equal(m.AgentHealth.Coverage.KnownBlindSpots, wantBlindSpots) {
+		t.Errorf("KnownBlindSpots = %q, want %q", m.AgentHealth.Coverage.KnownBlindSpots, wantBlindSpots)
+	}
+}
+
+func TestLoadJSONLV2Fields(t *testing.T) {
+	input := `{"kind":"exec","ts":1000,"pid":42,"ppid":1,"comm":"node","start_ns":99999,"exe_path":"/usr/bin/node","exe_inode":1234,"exe_dev":56,"step_name":"Build","tool_call_id":"tc_42","canary":true,"env_names":["API_KEY"]}
+{"kind":"exit","ts":2000,"pid":42,"start_ns":99999,"comm":"node"}
+`
+	evs, err := correlate.LoadJSONL(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 2 {
+		t.Fatalf("expected 2 events (exec + exit), got %d: %+v", len(evs), evs)
+	}
+	e := evs[0]
+	if e.StartNS != 99999 || e.ExePath != "/usr/bin/node" || e.ExeInode != 1234 || e.ExeDev != 56 ||
+		e.StepName != "Build" || e.ToolCallID != "tc_42" || !e.Canary || !slices.Equal(e.EnvNames, []string{"API_KEY"}) {
+		t.Fatalf("v2 fields not parsed accurately: %+v", e)
+	}
+	if evs[1].Kind != "exit" || evs[1].StartNS != 99999 {
+		t.Fatalf("exit event not parsed accurately: %+v", evs[1])
 	}
 }

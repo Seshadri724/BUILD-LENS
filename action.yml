@@ -1,5 +1,5 @@
 name: 'BuildLens'
-description: 'Continuous runtime dependency monitoring & credential exfiltration detection for CI builds'
+description: 'Local-first runtime dependency monitoring & credential exfiltration detection for CI builds'
 author: 'BuildLens'
 branding:
   icon: 'shield'
@@ -18,10 +18,14 @@ inputs:
     description: 'Path to write SARIF report'
     required: false
     default: 'buildlens.sarif'
-  debug:
-    description: 'Stream all raw events to disk (debug mode)'
+  digest:
+    description: 'Path to write aggregatable behavior digest JSON'
     required: false
-    default: 'false'
+    default: 'buildlens-digest.json'
+  receipt:
+    description: 'Path to write in-toto evidence receipt JSON'
+    required: false
+    default: 'buildlens-receipt.json'
   lockfile:
     description: 'Path to package lockfile used for attribution'
     required: false
@@ -30,6 +34,34 @@ inputs:
     description: 'Comma-separated extra hosts dependency install scripts may contact (e.g. binary mirrors)'
     required: false
     default: ''
+  canary:
+    description: 'Create harmless decoy canary files inside the isolated run dir and alert if accessed'
+    required: false
+    default: 'false'
+  summary-detail:
+    description: 'Step summary detail level: auto (default; minimal on public repos), minimal, or verbose'
+    required: false
+    default: 'auto'
+  otlp-endpoint:
+    description: 'Optional OTLP/HTTP trace endpoint (opt-in, fail-open)'
+    required: false
+    default: ''
+  base-digest:
+    description: 'Optional path to base branch behavior digest JSON for PR behavior diffing'
+    required: false
+    default: ''
+  encrypt-events-key-env:
+    description: 'Optional env var name holding passphrase to encrypt raw events.jsonl into .blenc'
+    required: false
+    default: ''
+  dev-unsigned:
+    description: 'Allow running prebuilt bl-agent without a .sha256 checksum file (development only)'
+    required: false
+    default: 'false'
+  debug:
+    description: 'Stream all raw events to disk (debug mode)'
+    required: false
+    default: 'false'
   upload-sarif:
     description: 'Upload the SARIF to GitHub code scanning at the end of the job (needs `security-events: write`)'
     required: false
@@ -44,14 +76,19 @@ outputs:
     description: 'Path to generated manifest'
   sarif:
     description: 'Path to generated SARIF'
+  digest:
+    description: 'Path to generated behavior digest'
+  receipt:
+    description: 'Path to generated in-toto evidence receipt'
   status:
     description: 'Run status (clean, findings, degraded)'
   findings_count:
     description: 'Number of detected security findings'
+  has_behavior_diff:
+    description: 'Whether behavior diff against base-digest detected changes (true/false)'
 
 runs:
   using: 'node24'
   main: 'action/main.js'
   post: 'action/post.js'
   post-if: 'always()'
-

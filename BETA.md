@@ -1,42 +1,42 @@
-# BuildLens early beta contract
+# BuildLens v2 early beta contract
 
-BuildLens is an **observe-only early beta** for teams that want runtime context around dependency behavior in GitHub Actions. Findings are investigation leads, not proof that a secret was read or transmitted.
+BuildLens v2 is a **local-first, zero-custody, observe-only** runtime diff and evidence tool for Linux GitHub Actions. Findings are correlated kernel evidence — not proof that file contents were read or transmitted.
 
-## Supported pilot scope
+## Supported scope
 
-- GitHub Actions on Linux x86-64. The verified live integration run used Ubuntu 22.04; other runner/kernel combinations need their own validation.
-- Linux kernel with BTF and passwordless `sudo` for loading eBPF probes.
-- npm package attribution when a compatible lockfile is available.
-- `observe` mode. `audit` records observations; it does not block network traffic. There is no deny-mode enforcement in this beta.
-- Begin with a disposable or non-sensitive repository. Do not treat a clean result as proof that a build is safe.
+- GitHub Actions on Linux x86-64 with kernel BTF (`/sys/kernel/btf/vmlinux`) and passwordless `sudo -n`. CI builds and tests both `ubuntu-22.04` and `ubuntu-24.04`.
+- Attribution lockfiles: `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, and `requirements.txt`.
+- Modes: `observe` (default) and `audit` (appends aggregate egress records on clean runs; never blocks traffic). The optional cgroup audit hook logs `wouldblock` and always returns allow.
+- Release binary integrity: tagged prebuilt binaries require a matching `.sha256` file unless `dev-unsigned: true` is set explicitly for development.
 
 ## What the agent observes
 
-- Process starts and process metadata, including command line and working directory when `/proc` allows it.
-- Successful `openat` calls for selected sensitive-looking paths. This is evidence that a path was opened, not that its contents were read.
-- IPv4 and IPv6 TCP connections and aggregate TCP bytes accepted by the kernel for a process and destination over the run.
-- DNS responses and visible TLS SNI when capture succeeds; some destinations remain IP addresses.
-- Sensitive-looking environment variable names at process start. The agent reads `/proc/<pid>/environ` to extract names; it does not intentionally write variable values to event records.
+- Process `exec` and `exit` events keyed by `(pid, start_ns)`, plus `/proc/<pid>/cmdline`, `/proc/<pid>/cwd`, and resolved `/proc/<pid>/exe` metadata (`exe_path`, `exe_dev`, `exe_inode`).
+- Successful `open`, `openat`, and `openat2` calls matching selected sensitive paths (up to 256 bytes via per-CPU scratch) and optional decoy canary paths (`bl_canary` / `canary-paths`).
+- IPv4/IPv6 TCP connections and aggregate `tcp_sendmsg` byte counts accepted by the kernel.
+- Plain UDP DNS responses and plaintext TLS ClientHello SNI when capture succeeds.
+- Sensitive-looking environment variable **names** at `exec` (bytes before `=`, plus non-secret `BUILDLENS_TOOL_CALL_ID`). Secret values are never materialized.
 
-BuildLens does not inspect file contents or network payloads. A file open followed by a connection is a time/process correlation, not data-flow proof. UDP egress other than the DNS response observation path is not monitored.
+Every manifest and receipt discloses `coverage` and `known_blind_spots`:
+- `io_uring_unmonitored`
+- `udp_egress_unmonitored`
+- `in_memory_env_reads_without_file_open`
+- `ipc_cross_process_taint`
 
-## Data handling
+## Data handling & confidentiality
 
-- Raw events are written to the runner's temporary directory. The manifest and SARIF are written to the workspace.
-- Local event and manifest artifacts may contain process IDs, command lines, working directories, file paths, host/IP destinations, and byte counts. Review them before sharing.
-- SARIF upload is disabled by default. If enabled, finding context—including paths, destinations, process chains, package attribution, and secret-looking variable names when relevant—is sent to GitHub Code Scanning.
-- No BuildLens backend upload is part of this beta.
+- **Zero vendor custody / zero phone-home.** No BuildLens backend exists in v2.
+- Raw events stay in a `0o700` temp dir (`0o600` files) on the runner. Set `encrypt-events-key-env` to write an AES-256-GCM `.blenc` archive for customer-owned storage and local `bl-agent hunt`.
+- `buildlens-digest.json` adheres to [schema/digest-v1.schema.json](schema/digest-v1.schema.json) (`additionalProperties: false`) — no file paths, repo names, SHAs, usernames, or command lines.
+- Step summaries default to `minimal` on public repos (`summary-detail: auto`), hiding raw command lines, process chains, and absolute paths. Pattern-aware redaction scrubs secret tokens before rendering verbose output.
+- Opt-in outbound paths only: `upload-sarif: true` (GitHub Code Scanning) and `otlp-endpoint` (customer-configured OTLP/HTTP collector).
+- `buildlens-receipt.json` is an in-toto v1 evidence receipt reporting `observed_sensitive_opens` and `known_blind_spots`; it never asserts `zero_secrets_touched`.
 
-## Monitoring status
+## Monitoring status & fail-open guarantees
 
-- If the platform, kernel, permissions, probe loading, or event stream is unsupported or incomplete, the Action must report `degraded` and continue the build without claiming a clean observation.
-- Ring-buffer drops make the run degraded. A degraded run means findings may be incomplete.
-- BuildLens is fail-open and does not block egress in this beta.
+- Unsupported platform, missing BTF, missing/bad `.sha256`, missing stats, missing heartbeat, `kill -9` mid-run, or any ring-buffer/map overflow marks the run `degraded` (with machine-readable `degraded_reasons`) and exits `0`.
+- A `degraded` run must never be treated as `clean`.
 
-## Before expanding the beta
+## Before expanding production rollout
 
-Measure package-attribution accuracy, false positives on clean workloads, missed controlled scenarios, event drops, and runtime overhead. Compare the same workflows with an existing runner-security tool. Set acceptable thresholds with pilot users before claiming detection rates or moving beyond observe-only mode.
-
-## Validation status
-
-Release `v0.2.3` passed the repository's Linux eBPF generation/build and live capture/Action integration workflow. That validates the workflow's controlled scenario on that release, not general detection accuracy. Any later source changes need their own passing `agent-ci` run before being treated as beta-ready.
+Verify the latest `agent-ci` Linux matrix (`ubuntu-22.04` and `ubuntu-24.04`), review the `gauntlet/` scoreboard, and measure false positives and overhead on your target repos via `.github/workflows/fp-validation.yml`. See [SECURITY.md](SECURITY.md) for the root/eBPF threat model and disclosure SLA.

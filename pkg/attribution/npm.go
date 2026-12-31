@@ -1,8 +1,6 @@
 package attribution
 
 import (
-	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -68,53 +66,11 @@ func ResolveLockfile(lockfilePath, pkgName string) (version, integrity string, e
 	if lockfilePath == "" || pkgName == "" {
 		return "", "", nil
 	}
-
-	b, err := os.ReadFile(lockfilePath)
-	if err != nil {
-		return "", "", err
-	}
-
-	var lf Lockfile
-	if err := json.Unmarshal(b, &lf); err != nil {
-		return "", "", err
-	}
-
-	// Check v2/v3 packages map first
-	key := "node_modules/" + pkgName
-	if pkg, ok := lf.Packages[key]; ok {
-		return pkg.Version, pkg.Integrity, nil
-	}
-
-	// Check dependencies map (v1/v2 fallback)
-	if pkg, ok := lf.Dependencies[pkgName]; ok {
-		return pkg.Version, pkg.Integrity, nil
-	}
-
-	return "", "", nil
+	return resolvePackageLockJSON(lockfilePath, pkgName)
 }
 
-// AttributeProcess attempts to accurately attribute an npm dependency with confidence rating.
+// AttributeProcess attempts to accurately attribute a dependency process across
+// npm, pnpm, yarn, and Python (pip/uv/poetry) with a confidence rating.
 func AttributeProcess(cwd, cmdline, lockfilePath string) runschema.Attribution {
-	pkgName, lifecycle := InferPackageFromCwd(cwd, cmdline)
-	if pkgName == "" {
-		return runschema.UnknownAttribution()
-	}
-
-	version, integrity, _ := ResolveLockfile(lockfilePath, pkgName)
-
-	confidence := "probable"
-	if version != "" && integrity != "" {
-		confidence = "confirmed"
-	}
-
-	return runschema.Attribution{
-		Package: runschema.PackageID{
-			Ecosystem:     "npm",
-			Name:          pkgName,
-			Version:       version,
-			IntegrityHash: integrity,
-		},
-		Confidence: confidence,
-		Lifecycle:  lifecycle,
-	}
+	return attributeEcosystemProcess(cwd, cmdline, lockfilePath)
 }

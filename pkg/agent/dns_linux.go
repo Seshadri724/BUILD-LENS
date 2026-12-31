@@ -3,10 +3,11 @@
 package agent
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"log"
 	"time"
-	"unsafe"
 
 	"github.com/buildlens/buildlens/pkg/runschema"
 	"golang.org/x/net/bpf"
@@ -68,6 +69,18 @@ func sniffDNS(emit func(runschema.Event), stop <-chan struct{}, debug bool) int 
 			log.Printf("BuildLens agent: DNS capture stopped: %v", err)
 			return count
 		}
+		if n < 0 {
+			continue
+		}
+		if n > len(buf) {
+			n = len(buf)
+		}
+		if oobn < 0 {
+			oobn = 0
+		}
+		if oobn > len(oob) {
+			oobn = len(oob)
+		}
 		// Loopback shows each packet twice (sent and received); keep the received copy.
 		if ll, ok := from.(*unix.SockaddrLinklayer); ok && ll.Pkttype == unix.PACKET_OUTGOING {
 			continue
@@ -84,14 +97,22 @@ func sniffDNS(emit func(runschema.Event), stop <-chan struct{}, debug bool) int 
 	}
 }
 
-// packetTime reads the SO_TIMESTAMPNS arrival time, falling back to now.
+// packetTime reads the SO_TIMESTAMPNS arrival time safely without unaligned
+// pointer casts, falling back to wall-clock time on malformed buffers.
 func packetTime(oob []byte) int64 {
+	if len(oob) == 0 {
+		return time.Now().UnixNano()
+	}
 	msgs, err := unix.ParseSocketControlMessage(oob)
 	if err == nil {
 		for _, m := range msgs {
-			if m.Header.Level == unix.SOL_SOCKET && m.Header.Type == unix.SCM_TIMESTAMPNS && len(m.Data) >= 16 {
-				ts := (*unix.Timespec)(unsafe.Pointer(&m.Data[0]))
-				return ts.Nano()
+			if m.Header.Level == unix.SOL_SOCKET && m.Header.Type == unix.SCM_TIMESTAMPNS {
+				var ts unix.Timespec
+				if err := binary.Read(bytes.NewReader(m.Data), binary.NativeEndian, &ts); err == nil {
+					if ts.Sec > 0 && ts.Nsec >= 0 && ts.Nsec < 1_000_000_000 {
+						return ts.Nano()
+					}
+				}
 			}
 		}
 	}

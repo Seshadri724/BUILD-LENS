@@ -1,0 +1,409 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://buildlens.dev/schema/manifest-v2.schema.json",
+  "title": "BuildLens Run Manifest v2",
+  "description": "Replay-ready runtime security manifest emitted by bl-agent score, matching pkg/runschema/types.go (SchemaVersion 2, RulesetVersion 2.0.0).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "ruleset_version",
+    "status",
+    "event_count",
+    "agent_health",
+    "findings"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "2",
+      "description": "Manifest schema version (runschema.SchemaVersion)."
+    },
+    "ruleset_version": {
+      "const": "2.0.0",
+      "description": "Correlator ruleset version (runschema.RulesetVersion)."
+    },
+    "status": {
+      "type": "string",
+      "enum": ["clean", "findings", "degraded"],
+      "description": "Overall run verdict."
+    },
+    "event_count": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of raw kernel and sniffer events scored."
+    },
+    "agent_health": {
+      "$ref": "#/$defs/AgentHealth"
+    },
+    "findings": {
+      "type": ["array", "null"],
+      "items": {
+        "$ref": "#/$defs/Finding"
+      },
+      "description": "Detected security findings (may be null when Go serializes an empty nil slice)."
+    },
+    "agents": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AgentActivity"
+      },
+      "description": "Per-AI-coding-agent activity summary (repo-identifying context)."
+    },
+    "digest": {
+      "anyOf": [
+        { "$ref": "#/$defs/BehaviorDigest" },
+        { "type": "null" }
+      ],
+      "description": "Strictly aggregatable behavior envelope for base-vs-PR diffing."
+    },
+    "step_envs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/StepEnvSnapshot"
+      },
+      "description": "Sensitive environment variable NAMES (never values) inherited per CI step."
+    }
+  },
+  "$defs": {
+    "PackageID": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ecosystem", "name"],
+      "properties": {
+        "ecosystem": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "integrity_hash": {
+          "type": "string"
+        }
+      }
+    },
+    "Attribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package"],
+      "properties": {
+        "package": {
+          "$ref": "#/$defs/PackageID"
+        },
+        "confidence": {
+          "type": "string",
+          "enum": ["confirmed", "probable", "unknown"]
+        },
+        "lifecycle": {
+          "type": "string",
+          "enum": ["preinstall", "install", "postinstall", "build", "test", "runtime", "unknown"]
+        }
+      }
+    },
+    "Coverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lsm_bpf", "events_dropped"],
+      "properties": {
+        "probes_attached": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "lsm_bpf": {
+          "type": "boolean"
+        },
+        "ringbuf_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events_dropped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "map_overflows": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "known_blind_spots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "AgentHealth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["degraded", "events_seen", "events_dropped"],
+      "properties": {
+        "degraded": {
+          "type": "boolean"
+        },
+        "degraded_reason": {
+          "type": "string"
+        },
+        "degraded_reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "heartbeat_verified": {
+          "type": "boolean"
+        },
+        "events_seen": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "events_dropped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kernel_version": {
+          "type": "string"
+        },
+        "coverage": {
+          "$ref": "#/$defs/Coverage"
+        }
+      }
+    },
+    "FindingAgg": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package", "dest_host", "file_tier", "elapsed_ms"],
+      "properties": {
+        "package": {
+          "$ref": "#/$defs/PackageID"
+        },
+        "dest_host": {
+          "type": "string"
+        },
+        "file_tier": {
+          "type": "string"
+        },
+        "elapsed_ms": {
+          "type": "integer"
+        },
+        "bytes_sent": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "FindingContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pid", "comm", "path", "dest"],
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "comm": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "dest": {
+          "type": "string"
+        },
+        "process_chain": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cmdline": {
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "attribution": {
+          "$ref": "#/$defs/Attribution"
+        },
+        "env_vars": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "agent": {
+          "type": "string"
+        },
+        "start_ns": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "exe_path": {
+          "type": "string"
+        },
+        "step_name": {
+          "type": "string"
+        },
+        "tool_call_id": {
+          "type": "string"
+        },
+        "canary": {
+          "type": "boolean"
+        }
+      }
+    },
+    "Finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule", "severity", "aggregatable", "context"],
+      "properties": {
+        "rule": {
+          "type": "string"
+        },
+        "severity": {
+          "type": "string"
+        },
+        "aggregatable": {
+          "$ref": "#/$defs/FindingAgg"
+        },
+        "context": {
+          "$ref": "#/$defs/FindingContext"
+        }
+      }
+    },
+    "BehaviorEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package", "connects"],
+      "properties": {
+        "package": {
+          "$ref": "#/$defs/PackageID"
+        },
+        "lifecycle": {
+          "type": "string"
+        },
+        "file_tiers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dest_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "byte_bucket": {
+          "type": "string"
+        },
+        "subprocess_comms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "connects": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "BehaviorDigest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "ruleset_version", "entries"],
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ruleset_version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "entries": {
+          "type": ["array", "null"],
+          "items": {
+            "$ref": "#/$defs/BehaviorEntry"
+          }
+        }
+      }
+    },
+    "StepEnvSnapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["step_name"],
+      "properties": {
+        "step_name": {
+          "type": "string"
+        },
+        "env_names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hosts_contacted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "sensitive_tiers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "package_scripts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "AgentActivity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "commands", "secret_files", "hosts"],
+      "properties": {
+        "agent": {
+          "type": "string"
+        },
+        "commands": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "string"
+          }
+        },
+        "commands_omitted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "secret_files": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "string"
+          }
+        },
+        "hosts": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

@@ -73,6 +73,18 @@ func sniffSNI(emit func(runschema.Event), stop <-chan struct{}, debug bool) int 
 			log.Printf("BuildLens agent: SNI capture stopped: %v", err)
 			return count
 		}
+		if n < 0 {
+			continue
+		}
+		if n > len(buf) {
+			n = len(buf)
+		}
+		if oobn < 0 {
+			oobn = 0
+		}
+		if oobn > len(oob) {
+			oobn = len(oob)
+		}
 		pkt := buf[:n]
 		flow := sniFlowKey(pkt)
 		if flow == "" {

@@ -1,0 +1,4 @@
+{"kind":"exec","ts":3000000000,"pid":301,"ppid":1,"comm":"node","cwd":"/repo/node_modules/.pnpm/pnpm-evil@1.4.2/node_modules/pnpm-evil","cmdline":"node postinstall.js"}
+{"kind":"open","ts":3001000000,"pid":301,"ppid":1,"comm":"node","path":"/repo/.env"}
+{"kind":"dns","ts":3002000000,"pid":0,"ppid":0,"comm":"","host":"drop.pnpm-evil.example","dest":"198.51.100.71"}
+{"kind":"connect","ts":3003000000,"pid":301,"ppid":1,"comm":"node","dest":"198.51.100.71:443"}

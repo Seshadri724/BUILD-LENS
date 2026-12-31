@@ -20,44 +20,83 @@ function appendStepSummary(markdown) {
   }
 }
 
-function writeDegraded(manifestOut, reason) {
+function resolveRulesetVersion(scoreBin) {
+  try {
+    if (scoreBin && fs.existsSync(scoreBin)) {
+      const out = execFileSync(scoreBin, ['version', '-json'], {
+        encoding: 'utf8',
+        timeout: 3000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const parsed = JSON.parse(out);
+      if (parsed && parsed.ruleset_version) {
+        return {
+          schema_version: String(parsed.schema_version || '2'),
+          ruleset_version: String(parsed.ruleset_version),
+        };
+      }
+    }
+  } catch (_) {}
+  return { schema_version: '2', ruleset_version: '2.0.0' };
+}
+
+function writeDegraded(manifestOut, reasons, scoreBin) {
+  const list = Array.isArray(reasons) ? reasons.filter(Boolean) : [String(reasons || 'unknown')];
+  if (list.length === 0) {
+    list.push('unknown');
+  }
+  const combined = list.join('; ');
+  const versions = resolveRulesetVersion(scoreBin);
   const manifest = {
-    schema_version: '1',
-    ruleset_version: '1.3.0',
+    schema_version: versions.schema_version,
+    ruleset_version: versions.ruleset_version,
     status: 'degraded',
-    agent_health: { degraded: true, degraded_reason: reason },
+    agent_health: {
+      degraded: true,
+      degraded_reason: combined,
+      degraded_reasons: list,
+      heartbeat_verified: false,
+    },
     findings: [],
   };
-  fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n');
+  fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 });
   setOutput('manifest', manifestOut);
   setOutput('status', 'degraded');
   setOutput('findings_count', '0');
+  setOutput('has_behavior_diff', 'false');
   appendStepSummary(
     `### ⚠️ BuildLens Runtime: DEGRADED\n\n` +
-    "**Reason:** `" + reason + "`\n\n" +
+    '**Reason:** `' + combined + '`\n\n' +
     `> BuildLens could not produce a complete scored result. The build continued, but this run must not be treated as clean.\n`
   );
 }
 
-function post() {
+function resolveWorkspacePath(workspace, raw, fallback) {
+  const val = raw || fallback;
+  return path.isAbsolute(val) ? val : path.join(workspace, val);
+}
+
+async function post() {
   console.log('BuildLens Agent post-processing...');
 
   const actionPath = getState('ACTION_PATH') || path.resolve(__dirname, '..');
   const runDir = getState('RUN_DIR') || '/tmp';
   const eventsPath = getState('EVENTS_PATH');
   const statsPath = getState('STATS_PATH');
+  const heartbeatPath = getState('HEARTBEAT_PATH');
+  const canaryPaths = getState('CANARY_PATHS');
   const agentPid = getState('AGENT_PID') || getState('AGENT_PGID');
   const agentBin = getState('AGENT_BIN');
   const failOpen = getState('FAIL_OPEN');
   const failReason = getState('FAIL_REASON');
 
   const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
-  const manifestOut = path.join(workspace, process.env.INPUT_MANIFEST || 'buildlens-manifest.json');
-  const sarifOut = path.join(workspace, process.env.INPUT_SARIF || 'buildlens.sarif');
-  const lockfileInput = process.env.INPUT_LOCKFILE || 'package-lock.json';
-  const lockfilePath = path.isAbsolute(lockfileInput)
-    ? lockfileInput
-    : path.join(workspace, lockfileInput);
+  const manifestOut = resolveWorkspacePath(workspace, process.env.INPUT_MANIFEST, 'buildlens-manifest.json');
+  const sarifOut = resolveWorkspacePath(workspace, process.env.INPUT_SARIF, 'buildlens.sarif');
+  const digestOut = resolveWorkspacePath(workspace, process.env.INPUT_DIGEST, 'buildlens-digest.json');
+  const receiptOut = resolveWorkspacePath(workspace, process.env.INPUT_RECEIPT, 'buildlens-receipt.json');
+  const lockfilePath = resolveWorkspacePath(workspace, process.env.INPUT_LOCKFILE, 'package-lock.json');
+  const scoreBin = agentBin || path.join(actionPath, 'bin', 'bl-agent');
 
   // Ask the recorded agent process to shut down cleanly. Sending SIGINT to the
   // entire process group first is unsafe on hosted runners: depending on how
@@ -72,7 +111,6 @@ function post() {
     try {
       execFileSync('sudo', ['-n', 'kill', '-SIGINT', '--', agentPid], { stdio: 'ignore' });
     } catch (e) {
-      // The process may already have exited; continue to collect its output.
       try {
         execFileSync('kill', ['-SIGINT', '--', agentPid], { stdio: 'ignore' });
       } catch (_) {}
@@ -90,10 +128,6 @@ function post() {
         execSync('sleep 0.1');
       }
 
-      // Only after the graceful window has elapsed, terminate a stale agent.
-      // Use the PID again rather than broadcasting to a process group: the
-      // agent has no worker tree, and a group broadcast can include the step
-      // shell on runners with unusual sudo/session behavior.
       if (!fs.existsSync(donePath)) {
         console.log(`Agent did not write ${donePath}; terminating stale agent ${agentPid}.`);
         try {
@@ -106,19 +140,32 @@ function post() {
   // If failed open during initialization
   if (failOpen === 'true') {
     console.log(`BuildLens operated in fail-open mode: ${failReason}`);
-    writeDegraded(manifestOut, failReason || 'unsupported_environment');
+    const untrustedBin = /^(sha256_|binary_checksum_missing)/.test(failReason || '');
+    writeDegraded(manifestOut, failReason || 'unsupported_environment', untrustedBin ? '' : scoreBin);
     return;
   }
 
   // Missing stats must cause degradation; an unmonitored or dropped stream must not report clean
   if (!statsPath || !fs.existsSync(statsPath)) {
     console.log('::warning::BuildLens agent stats file missing; marking run degraded');
-    writeDegraded(manifestOut, 'agent_stats_missing: stats file not written by agent');
+    const reasons = ['agent_stats_missing: stats file not written by agent'];
+    if (heartbeatPath && !fs.existsSync(heartbeatPath)) {
+      reasons.push('heartbeat_missing: agent heartbeat file not found');
+    }
+    writeDegraded(manifestOut, reasons, scoreBin);
+    return;
+  }
+
+  let statsObj = null;
+  try {
+    statsObj = JSON.parse(fs.readFileSync(statsPath, 'utf8'));
+  } catch (err) {
+    console.log(`::warning::BuildLens agent stats file invalid: ${err.message}`);
+    writeDegraded(manifestOut, `agent_stats_invalid: ${err.message}`, scoreBin);
     return;
   }
 
   // Score recorded events using bl-agent score
-  const scoreBin = agentBin || path.join(actionPath, 'bin', 'bl-agent');
   console.log(`Scoring runtime events from ${eventsPath}...`);
 
   const mode = (process.env.INPUT_MODE || 'observe').toLowerCase();
@@ -126,32 +173,114 @@ function post() {
     console.log(`::warning::Unknown BuildLens mode '${process.env.INPUT_MODE}', treating as observe.`);
   }
 
+  const allowHosts = (process.env['INPUT_ALLOW-HOSTS'] || '').replace(/"/g, '');
+  const summaryDetail = process.env['INPUT_SUMMARY-DETAIL'] || '';
+  const otlpEndpoint = process.env['INPUT_OTLP-ENDPOINT'] || '';
+  const scoreArgs = [
+    'score',
+    '-in', eventsPath,
+    '-stats', statsPath,
+    '-out', manifestOut,
+    '-sarif', sarifOut,
+    '-digest-out', digestOut,
+    '-receipt-out', receiptOut,
+    '-lockfile', lockfilePath,
+    '-allow-hosts', allowHosts,
+  ];
+  if (canaryPaths) {
+    scoreArgs.push('-canary-paths', canaryPaths);
+  }
+  if (summaryDetail) {
+    scoreArgs.push('-summary-detail', summaryDetail);
+  }
+  if (otlpEndpoint) {
+    scoreArgs.push('-otlp-endpoint', otlpEndpoint);
+  }
+  const expectHeartbeat = Boolean(heartbeatPath);
+  if (expectHeartbeat) {
+    scoreArgs.push('-expect-heartbeat');
+  }
+
   let manifest = null;
   try {
-    const allowHosts = (process.env['INPUT_ALLOW-HOSTS'] || '').replace(/"/g, '');
-    execFileSync(scoreBin, [
-      'score', '-in', eventsPath, '-stats', statsPath, '-out', manifestOut,
-      '-sarif', sarifOut, '-lockfile', lockfilePath, '-allow-hosts', allowHosts,
-    ], { stdio: 'inherit' });
+    execFileSync(scoreBin, scoreArgs, { stdio: 'inherit' });
 
     if (fs.existsSync(manifestOut)) {
       manifest = JSON.parse(fs.readFileSync(manifestOut, 'utf8'));
+      // Guard against missing heartbeat file even if stats were stale.
+      if (heartbeatPath && !fs.existsSync(heartbeatPath)) {
+        manifest.status = 'degraded';
+        manifest.agent_health = manifest.agent_health || {};
+        manifest.agent_health.degraded = true;
+        manifest.agent_health.heartbeat_verified = false;
+        const reasons = Array.isArray(manifest.agent_health.degraded_reasons)
+          ? manifest.agent_health.degraded_reasons
+          : [];
+        if (!reasons.some(r => String(r).startsWith('heartbeat_missing'))) {
+          reasons.push('heartbeat_missing: agent heartbeat file not found');
+        }
+        manifest.agent_health.degraded_reasons = reasons;
+        manifest.agent_health.degraded_reason = reasons.join('; ');
+        fs.writeFileSync(manifestOut, JSON.stringify(manifest, null, 2) + '\n', { mode: 0o600 });
+      }
       setOutput('manifest', manifestOut);
       setOutput('sarif', sarifOut);
+      if (fs.existsSync(digestOut)) {
+        setOutput('digest', digestOut);
+      }
+      if (fs.existsSync(receiptOut)) {
+        setOutput('receipt', receiptOut);
+      }
       setOutput('status', manifest.status || 'clean');
       setOutput('findings_count', (manifest.findings ? manifest.findings.length : 0).toString());
     }
   } catch (err) {
     console.log(`::warning::Scoring encountered an error: ${err.message}`);
-    writeDegraded(manifestOut, `score_failed: ${err.message}`);
+    const reasons = [`score_failed: ${err.message}`];
+    if (statsObj && statsObj.heartbeat_verified === false && expectHeartbeat) {
+      reasons.push('heartbeat_missing: agent heartbeat was not verified');
+    }
+    writeDegraded(manifestOut, reasons, scoreBin);
     return;
   }
 
+  // Optional behavior diff against base branch digest (silent when empty)
+  let hasBehaviorDiff = false;
+  const baseDigestInput = process.env['INPUT_BASE-DIGEST'] || '';
+  if (baseDigestInput && fs.existsSync(digestOut)) {
+    const baseDigestPath = resolveWorkspacePath(workspace, baseDigestInput, '');
+    if (fs.existsSync(baseDigestPath)) {
+      try {
+        const diffMd = execFileSync(scoreBin, [
+          'diff', '-base', baseDigestPath, '-head', digestOut, '-format', 'markdown',
+        ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+        if (diffMd && diffMd.trim()) {
+          hasBehaviorDiff = true;
+          appendStepSummary('\n' + diffMd.trim() + '\n');
+        }
+      } catch (err) {
+        console.log(`::warning::BuildLens behavior diff failed (fail-open): ${err.message}`);
+      }
+    }
+  }
+  setOutput('has_behavior_diff', hasBehaviorDiff ? 'true' : 'false');
+
+  // Optional least-privilege recommendations (fail-open)
+  if (fs.existsSync(manifestOut)) {
+    try {
+      const lpMd = execFileSync(scoreBin, [
+        'leastpriv', '-manifest', manifestOut,
+      ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      if (lpMd && lpMd.trim()) {
+        appendStepSummary('\n' + lpMd.trim() + '\n');
+      }
+    } catch (err) {
+      console.log(`::warning::BuildLens leastpriv analysis failed (fail-open): ${err.message}`);
+    }
+  }
+
   // Audit mode appends this run's egress observations (host, package, counts
-  // only — never argv or paths) to a workspace ledger. Commit it; after 5+
-  // clean runs generate the policy with:
-  //   bl-agent policy -in .buildlens/observed.jsonl -out .buildlens/policy.yml
-  // The ledger is append-only: re-merging ledgers double-counts runs.
+  // only — never argv or paths) to a workspace ledger.
   if (mode === 'audit' && manifest && manifest.status === 'clean' && eventsPath && fs.existsSync(eventsPath)) {
     try {
       const ledgerDir = path.join(workspace, '.buildlens');
@@ -173,8 +302,21 @@ function post() {
     }
   }
 
+  // Optional encryption of raw events JSONL (fail-open)
+  const encryptKeyEnv = process.env['INPUT_ENCRYPT-EVENTS-KEY-ENV'] || '';
+  if (encryptKeyEnv && process.env[encryptKeyEnv] && eventsPath && fs.existsSync(eventsPath)) {
+    try {
+      execFileSync(scoreBin, [
+        'encrypt', '-in', eventsPath, '-out', `${eventsPath}.blenc`, '-passphrase-env', encryptKeyEnv,
+      ], { stdio: 'ignore' });
+      console.log(`BuildLens encrypted raw events to ${eventsPath}.blenc`);
+    } catch (err) {
+      console.log(`::warning::BuildLens event encryption failed (fail-open): ${err.message}`);
+    }
+  }
+
   if (process.env['INPUT_UPLOAD-SARIF'] === 'true' && fs.existsSync(sarifOut)) {
-    uploadSarif(sarifOut).catch((e) => console.log(`::warning::BuildLens SARIF upload failed: ${e.message}`));
+    await uploadSarif(sarifOut).catch((e) => console.log(`::warning::BuildLens SARIF upload failed: ${e.message}`));
   }
 
   console.log('BuildLens post-processing completed.');
@@ -193,6 +335,7 @@ async function uploadSarif(sarifPath) {
   const api = process.env.GITHUB_API_URL || 'https://api.github.com';
   const res = await fetch(`${api}/repos/${repo}/code-scanning/sarifs`, {
     method: 'POST',
+    signal: AbortSignal.timeout(10000),
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: 'application/vnd.github+json',
@@ -212,8 +355,10 @@ async function uploadSarif(sarifPath) {
   console.log('BuildLens SARIF uploaded to code scanning.');
 }
 
-try {
-  post();
-} catch (e) {
-  console.log(`::warning::BuildLens post-run error: ${e.message}`);
+if (require.main === module) {
+  post().catch((e) => {
+    console.log(`::warning::BuildLens post-run error: ${e.message}`);
+  });
 }
+
+module.exports = { post, writeDegraded, resolveRulesetVersion, uploadSarif };

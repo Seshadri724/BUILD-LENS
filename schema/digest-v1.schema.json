@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://buildlens.dev/schema/digest-v1.schema.json",
+  "title": "BuildLens Behavior Digest v1",
+  "description": "Strictly aggregatable runtime behavior envelope matching runschema.BehaviorDigest in pkg/runschema/types.go. Contains no repo names, paths, SHAs, usernames, or command lines.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "ruleset_version",
+    "entries"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Source run schema version (e.g. \"2\")."
+    },
+    "ruleset_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "Source correlator ruleset version (e.g. \"2.0.0\")."
+    },
+    "entries": {
+      "type": ["array", "null"],
+      "items": {
+        "$ref": "#/$defs/BehaviorEntry"
+      },
+      "description": "Normalized per-package behavior summaries safe to cache and diff across branches."
+    }
+  },
+  "$defs": {
+    "PackageID": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ecosystem", "name"],
+      "properties": {
+        "ecosystem": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "integrity_hash": {
+          "type": "string"
+        }
+      }
+    },
+    "BehaviorEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package", "connects"],
+      "properties": {
+        "package": {
+          "$ref": "#/$defs/PackageID"
+        },
+        "lifecycle": {
+          "type": "string"
+        },
+        "file_tiers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "dest_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "byte_bucket": {
+          "type": "string"
+        },
+        "subprocess_comms": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "connects": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

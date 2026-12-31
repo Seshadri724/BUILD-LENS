@@ -4,8 +4,8 @@
 package runschema
 
 const (
-	SchemaVersion  = "1"
-	RulesetVersion = "1.3.0"
+	SchemaVersion  = "2"
+	RulesetVersion = "2.0.0"
 )
 
 // PackageID is the only key used for cross-run aggregation.
@@ -68,15 +68,44 @@ type Event struct {
 	// EnvNames on "exec" events: sensitive-looking environment variable NAMES
 	// present at exec (matched at capture; values are never read or stored).
 	EnvNames []string `json:"env_names,omitempty"`
+	// StartNS is the monotonic boot-time task start timestamp (ns) used with
+	// PID to prevent PID-reuse aliasing. Zero on legacy v1 recordings.
+	StartNS uint64 `json:"start_ns,omitempty"`
+	// ExePath/ExeInode/ExeDev capture resolved executable identity at exec so
+	// exemptions never trust spoofable process comm names alone.
+	ExePath  string `json:"exe_path,omitempty"`
+	ExeInode uint64 `json:"exe_inode,omitempty"`
+	ExeDev   uint64 `json:"exe_dev,omitempty"`
+	// StepName records the CI step boundary active when the event occurred.
+	StepName string `json:"step_name,omitempty"`
+	// ToolCallID links an exec event back to an AI agent's tool invocation
+	// span (from BUILDLENS_TOOL_CALL_ID) for intent-to-syscall correlation.
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	// Canary marks an event that touched an explicitly configured decoy path or token.
+	Canary bool `json:"canary,omitempty"`
+}
+
+// Coverage discloses exactly what the agent monitored and what stayed blind.
+// Receipts and summaries must report these limits rather than claiming total coverage.
+type Coverage struct {
+	ProbesAttached  []string          `json:"probes_attached,omitempty"`
+	LSMBpf          bool              `json:"lsm_bpf"`
+	RingbufBytes    uint64            `json:"ringbuf_bytes,omitempty"`
+	EventsDropped   uint64            `json:"events_dropped"`
+	MapOverflows    map[string]uint64 `json:"map_overflows,omitempty"`
+	KnownBlindSpots []string          `json:"known_blind_spots,omitempty"`
 }
 
 // AgentHealth reports telemetry, event drops, and degradation status.
 type AgentHealth struct {
-	Degraded       bool   `json:"degraded"`
-	DegradedReason string `json:"degraded_reason,omitempty"`
-	EventsSeen     uint64 `json:"events_seen"`
-	EventsDropped  uint64 `json:"events_dropped"`
-	KernelVersion  string `json:"kernel_version,omitempty"`
+	Degraded          bool     `json:"degraded"`
+	DegradedReason    string   `json:"degraded_reason,omitempty"`
+	DegradedReasons   []string `json:"degraded_reasons,omitempty"`
+	HeartbeatVerified bool     `json:"heartbeat_verified,omitempty"`
+	EventsSeen        uint64   `json:"events_seen"`
+	EventsDropped     uint64   `json:"events_dropped"`
+	KernelVersion     string   `json:"kernel_version,omitempty"`
+	Coverage          Coverage `json:"coverage,omitempty"`
 }
 
 // FindingAgg is safe to roll up across customers.
@@ -105,6 +134,16 @@ type FindingContext struct {
 	EnvVars []string `json:"env_vars,omitempty"`
 	// Agent names the AI coding agent whose process tree did this, if any.
 	Agent string `json:"agent,omitempty"`
+	// StartNS disambiguates PID reuse in forensic output.
+	StartNS uint64 `json:"start_ns,omitempty"`
+	// ExePath records the resolved executable path (unspoofable vs comm).
+	ExePath string `json:"exe_path,omitempty"`
+	// StepName names the CI step active during the observation.
+	StepName string `json:"step_name,omitempty"`
+	// ToolCallID links the finding to an AI agent's OTel tool invocation span.
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	// Canary reports whether a zero-FP decoy credential was accessed.
+	Canary bool `json:"canary,omitempty"`
 }
 
 type Finding struct {
@@ -112,6 +151,38 @@ type Finding struct {
 	Severity     string         `json:"severity"`
 	Aggregatable FindingAgg     `json:"aggregatable"`
 	Context      FindingContext `json:"context"`
+}
+
+// BehaviorEntry is a strictly aggregatable summary of observed package or step
+// behavior (including clean runs). It must NEVER hold paths, repo names, SHAs,
+// usernames, or command lines so it is safe to cache and diff across branches.
+type BehaviorEntry struct {
+	Package         PackageID `json:"package"`
+	Lifecycle       string    `json:"lifecycle,omitempty"`
+	FileTiers       []string  `json:"file_tiers,omitempty"`
+	DestHosts       []string  `json:"dest_hosts,omitempty"`
+	ByteBucket      string    `json:"byte_bucket,omitempty"`
+	SubprocessComms []string  `json:"subprocess_comms,omitempty"`
+	Connects        int       `json:"connects"`
+}
+
+// BehaviorDigest captures the normalized runtime behavior envelope of a run
+// for base-vs-PR dependency diffing with zero repo-identifying context.
+type BehaviorDigest struct {
+	SchemaVersion  string          `json:"schema_version"`
+	RulesetVersion string          `json:"ruleset_version"`
+	Entries        []BehaviorEntry `json:"entries"`
+}
+
+// StepEnvSnapshot records sensitive environment variable NAMES (never values)
+// inherited by processes in a CI step alongside observed network/file activity.
+// Local/repo context — used to generate secret least-privilege YAML diffs.
+type StepEnvSnapshot struct {
+	StepName       string   `json:"step_name"`
+	EnvNames       []string `json:"env_names,omitempty"`
+	HostsContacted []string `json:"hosts_contacted,omitempty"`
+	SensitiveTiers []string `json:"sensitive_tiers,omitempty"`
+	PackageScripts []string `json:"package_scripts,omitempty"`
 }
 
 type Manifest struct {
@@ -123,6 +194,10 @@ type Manifest struct {
 	Findings       []Finding   `json:"findings"`
 	// Agents reports what each AI coding agent's process tree did, findings or not.
 	Agents []AgentActivity `json:"agents,omitempty"`
+	// Digest holds the strictly aggregatable behavior envelope for base-vs-PR diffing.
+	Digest *BehaviorDigest `json:"digest,omitempty"`
+	// StepEnvs tracks env var names inherited per CI step (never values).
+	StepEnvs []StepEnvSnapshot `json:"step_envs,omitempty"`
 }
 
 // AgentActivity is repo-identifying (commands and paths). Must not enter

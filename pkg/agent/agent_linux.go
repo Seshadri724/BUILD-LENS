@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,12 +26,13 @@ import (
 )
 
 // Record loads eBPF probes, attaches to kernel tracepoints, enriches events with
-// procfs metadata (/proc/<pid>/cmdline, cwd), and streams to JSONL.
+// procfs metadata (/proc/<pid>/cmdline, cwd, exe, env names), and streams to JSONL.
 func Record(opts RecordOptions) error {
 	startTime := time.Now()
+	selfPID := uint32(os.Getpid())
 
 	if dir := filepath.Dir(opts.OutPath); dir != "" && dir != "." {
-		_ = os.MkdirAll(dir, 0o755)
+		_ = os.MkdirAll(dir, 0o700)
 	}
 
 	readyPath := opts.OutPath + ".ready"
@@ -39,11 +41,12 @@ func Record(opts RecordOptions) error {
 	// Fail-open check: BTF must be present on Linux runner
 	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); os.IsNotExist(err) {
 		log.Printf("BuildLens agent: /sys/kernel/btf/vmlinux missing — operating in fail-open mode")
-		_ = os.WriteFile(readyPath, []byte("ready\n"), 0o644)
+		_ = os.WriteFile(readyPath, []byte("ready\n"), 0o600)
 		defer os.Remove(readyPath)
 
 		sigCh := make(chan os.Signal, 1)
 		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
 		if opts.Duration > 0 {
 			select {
 			case <-sigCh:
@@ -52,7 +55,7 @@ func Record(opts RecordOptions) error {
 		} else {
 			<-sigCh
 		}
-		_ = os.WriteFile(donePath, []byte("done\n"), 0o644)
+		_ = os.WriteFile(donePath, []byte("done\n"), 0o600)
 		return nil
 	}
 
@@ -71,26 +74,80 @@ func Record(opts RecordOptions) error {
 		probes = "all"
 	}
 
+	var probesAttached []string
+	knownBlindSpots := DefaultKnownBlindSpots()
+	addBlindSpot := func(s string) {
+		knownBlindSpots = append(knownBlindSpots, s)
+	}
+
 	if probes == "all" || probes == "exec" {
 		execTp, err := link.Tracepoint("sched", "sched_process_exec", objs.HandleExec, nil)
 		if err != nil {
 			return fmt.Errorf("attach exec tracepoint: %w", err)
 		}
 		defer execTp.Close()
+		probesAttached = append(probesAttached, "sched_process_exec")
+
+		exitTp, err := link.Tracepoint("sched", "sched_process_exit", objs.HandleExit, nil)
+		if err != nil {
+			log.Printf("BuildLens agent: sched_process_exit unavailable (%v); continuing without exit events", err)
+			addBlindSpot("sched_process_exit_unavailable")
+		} else {
+			defer exitTp.Close()
+			probesAttached = append(probesAttached, "sched_process_exit")
+		}
 	}
 
 	if probes == "all" || probes == "open" {
-		openTp, err := link.Tracepoint("syscalls", "sys_enter_openat", objs.HandleOpenat, nil)
+		openatTp, err := link.Tracepoint("syscalls", "sys_enter_openat", objs.HandleOpenat, nil)
 		if err != nil {
 			return fmt.Errorf("attach openat tracepoint: %w", err)
 		}
-		defer openTp.Close()
+		defer openatTp.Close()
+		probesAttached = append(probesAttached, "sys_enter_openat")
 
-		openExitTp, err := link.Tracepoint("syscalls", "sys_exit_openat", objs.HandleOpenatExit, nil)
+		openatExitTp, err := link.Tracepoint("syscalls", "sys_exit_openat", objs.HandleOpenatExit, nil)
 		if err != nil {
 			return fmt.Errorf("attach openat exit tracepoint: %w", err)
 		}
-		defer openExitTp.Close()
+		defer openatExitTp.Close()
+		probesAttached = append(probesAttached, "sys_exit_openat")
+
+		// Legacy open(2) syscall tracepoints: fail-open on kernels without them.
+		openTp, err := link.Tracepoint("syscalls", "sys_enter_open", objs.HandleOpen, nil)
+		if err != nil {
+			log.Printf("BuildLens agent: sys_enter_open unavailable (%v); continuing", err)
+			addBlindSpot("sys_open_unavailable")
+		} else {
+			openExitTp, err := link.Tracepoint("syscalls", "sys_exit_open", objs.HandleOpenExit, nil)
+			if err != nil {
+				_ = openTp.Close()
+				log.Printf("BuildLens agent: sys_exit_open unavailable (%v); continuing", err)
+				addBlindSpot("sys_open_unavailable")
+			} else {
+				defer openTp.Close()
+				defer openExitTp.Close()
+				probesAttached = append(probesAttached, "sys_enter_open", "sys_exit_open")
+			}
+		}
+
+		// openat2(2) syscall tracepoints (Linux 5.6+): fail-open on older kernels.
+		openat2Tp, err := link.Tracepoint("syscalls", "sys_enter_openat2", objs.HandleOpenat2, nil)
+		if err != nil {
+			log.Printf("BuildLens agent: sys_enter_openat2 unavailable (%v); continuing", err)
+			addBlindSpot("sys_openat2_unavailable")
+		} else {
+			openat2ExitTp, err := link.Tracepoint("syscalls", "sys_exit_openat2", objs.HandleOpenat2Exit, nil)
+			if err != nil {
+				_ = openat2Tp.Close()
+				log.Printf("BuildLens agent: sys_exit_openat2 unavailable (%v); continuing", err)
+				addBlindSpot("sys_openat2_unavailable")
+			} else {
+				defer openat2Tp.Close()
+				defer openat2ExitTp.Close()
+				probesAttached = append(probesAttached, "sys_enter_openat2", "sys_exit_openat2")
+			}
+		}
 	}
 
 	if probes == "all" || probes == "connect" {
@@ -105,6 +162,7 @@ func Record(opts RecordOptions) error {
 			return fmt.Errorf("attach tcp_v4_connect kretprobe: %w", err)
 		}
 		defer connectReturn.Close()
+		probesAttached = append(probesAttached, "tcp_v4_connect")
 
 		connect6Entry, err := link.Kprobe("tcp_v6_connect", objs.HandleTcp6ConnectEntry, nil)
 		if err != nil {
@@ -117,6 +175,7 @@ func Record(opts RecordOptions) error {
 			return fmt.Errorf("attach tcp_v6_connect kretprobe: %w", err)
 		}
 		defer connect6Return.Close()
+		probesAttached = append(probesAttached, "tcp_v6_connect")
 	}
 
 	if probes == "all" || probes == "send" {
@@ -131,7 +190,11 @@ func Record(opts RecordOptions) error {
 			return fmt.Errorf("attach tcp_sendmsg kretprobe: %w", err)
 		}
 		defer sendReturn.Close()
+		probesAttached = append(probesAttached, "tcp_sendmsg")
 	}
+
+	lsmBpf := readLSMBpf()
+	kernelVersion := ReadKernelVersion()
 
 	rd, err := ringbuf.NewReader(objs.Events)
 	if err != nil {
@@ -142,7 +205,7 @@ func Record(opts RecordOptions) error {
 	var enc *json.Encoder
 	var outFile *os.File
 	if !opts.NoJSON {
-		f, err := os.Create(opts.OutPath)
+		f, err := os.OpenFile(opts.OutPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
 			return fmt.Errorf("create events output file: %w", err)
 		}
@@ -150,7 +213,7 @@ func Record(opts RecordOptions) error {
 		outFile = f
 		enc = json.NewEncoder(f)
 	}
-	// The DNS sniffer writes from its own goroutine.
+	// The DNS/SNI/enforce sniffers write from their own goroutines.
 	var encMu sync.Mutex
 	emit := func(e runschema.Event) {
 		if enc == nil {
@@ -181,25 +244,58 @@ func Record(opts RecordOptions) error {
 	if opts.Enforce == "audit" {
 		if h, err := attachEnforceHook(); err != nil {
 			log.Printf("BuildLens agent: enforce hook unavailable (%v); continuing observe-only", err)
+			addBlindSpot("cgroup_connect_audit_unavailable")
 			enforceDone <- 0
 		} else {
 			enforce = h
+			probesAttached = append(probesAttached, "cgroup_connect_audit")
 			go func() { enforceDone <- h.readEnforceEvents(emit, stopEnforce, opts.Debug) }()
 		}
 	} else {
 		enforceDone <- 0
 	}
 
+	// Periodic heartbeat marker proves the agent stayed alive during the run.
+	var heartbeatOK atomic.Bool
+	stopHeartbeat := make(chan struct{})
+	heartbeatDone := make(chan struct{})
+	if opts.HeartbeatPath != "" {
+		if writeHeartbeat(opts.HeartbeatPath) {
+			heartbeatOK.Store(true)
+		}
+		go func() {
+			defer close(heartbeatDone)
+			ticker := time.NewTicker(2 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopHeartbeat:
+					return
+				case <-ticker.C:
+					if writeHeartbeat(opts.HeartbeatPath) {
+						heartbeatOK.Store(true)
+					}
+				}
+			}
+		}()
+	} else {
+		close(heartbeatDone)
+	}
+
 	// Signal readiness to workflow steps
-	if err := os.WriteFile(readyPath, []byte("ready\n"), 0o644); err != nil {
+	if err := os.WriteFile(readyPath, []byte("ready\n"), 0o600); err != nil {
+		close(stopHeartbeat)
+		<-heartbeatDone
 		return fmt.Errorf("write readiness marker: %w", err)
 	}
 	defer os.Remove(readyPath)
 
-	log.Printf("BuildLens agent: probes attached [%s]; monitoring (out=%s, debug=%v)", probes, opts.OutPath, opts.Debug)
+	log.Printf("BuildLens agent: version=%q kernel=%s lsm_bpf=%v probes=%v (out=%s, debug=%v)",
+		opts.Version, kernelVersion, lsmBpf, probesAttached, opts.OutPath, opts.Debug)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	doneReader := make(chan struct{})
 	go func() {
@@ -216,7 +312,7 @@ func Record(opts RecordOptions) error {
 	}()
 
 	var counts struct {
-		exec, open, connect, send, dropped uint64
+		exec, exit, open, connect, send, dropped uint64
 	}
 
 	for {
@@ -234,46 +330,80 @@ func Record(opts RecordOptions) error {
 			counts.dropped++
 			continue
 		}
+		// Never emit or incriminate the agent's own /proc reads or teardown.
+		if ev.PID == selfPID {
+			continue
+		}
 
 		nowNano := time.Now().UnixNano()
 		comm := cString(ev.Comm[:])
+		stepName := ReadStepMarker(opts.StepMarkerPath)
 
 		switch ev.Kind {
 		case evtExec:
 			counts.exec++
 			// Live process metadata enrichment via /proc. Environ contributes
-			// secret-bearing variable NAMES only; values never leave the runner.
+			// secret-bearing variable NAMES only (plus non-secret BUILDLENS_TOOL_CALL_ID);
+			// secret values never leave the runner.
 			cmdline := ReadProcessCmdline(ev.PID)
 			cwd := ReadProcessCwd(ev.PID)
+			exePath, exeDev, exeInode := ReadProcessExeMeta(ev.PID)
+			envNames, toolCallID := ReadProcessEnvMeta(ev.PID)
 
 			e := runschema.Event{
-				Kind:     "exec",
+				Kind:       "exec",
+				TS:         nowNano,
+				PID:        ev.PID,
+				PPID:       ev.PPID,
+				Comm:       comm,
+				Cmdline:    cmdline,
+				Cwd:        cwd,
+				EnvNames:   correlate.SensitiveEnvNames(envNames),
+				StartNS:    ev.StartNS,
+				ExePath:    exePath,
+				ExeInode:   exeInode,
+				ExeDev:     exeDev,
+				StepName:   stepName,
+				ToolCallID: toolCallID,
+			}
+			if opts.Debug {
+				log.Printf("[debug] exec pid=%d ppid=%d start_ns=%d comm=%s exe=%q cmdline=%q cwd=%q", e.PID, e.PPID, e.StartNS, e.Comm, e.ExePath, e.Cmdline, e.Cwd)
+			}
+			emit(e)
+
+		case evtExit:
+			counts.exit++
+			e := runschema.Event{
+				Kind:     "exit",
 				TS:       nowNano,
 				PID:      ev.PID,
 				PPID:     ev.PPID,
 				Comm:     comm,
-				Cmdline:  cmdline,
-				Cwd:      cwd,
-				EnvNames: correlate.SensitiveEnvNames(ReadProcessEnvNames(ev.PID)),
+				StartNS:  ev.StartNS,
+				StepName: stepName,
 			}
 			if opts.Debug {
-				log.Printf("[debug] exec pid=%d ppid=%d comm=%s cmdline=%q cwd=%q", e.PID, e.PPID, e.Comm, e.Cmdline, e.Cwd)
+				log.Printf("[debug] exit pid=%d ppid=%d start_ns=%d comm=%s", e.PID, e.PPID, e.StartNS, e.Comm)
 			}
 			emit(e)
 
 		case evtOpen:
 			counts.open++
 			path := cString(ev.Path[:])
+			canary := IsCanaryPath(path, opts.CanaryPaths)
 			e := runschema.Event{
-				Kind: "open",
-				TS:   nowNano,
-				PID:  ev.PID,
-				PPID: ev.PPID,
-				Comm: comm,
-				Path: path,
+				Kind:     "open",
+				TS:       nowNano,
+				PID:      ev.PID,
+				PPID:     ev.PPID,
+				Comm:     comm,
+				Path:     path,
+				StartNS:  ev.StartNS,
+				StepName: stepName,
+				Canary:   canary,
 			}
 			if opts.Debug {
-				log.Printf("[debug] open pid=%d comm=%s path=%q", e.PID, e.Comm, e.Path)
+				log.Printf("[debug] open pid=%d start_ns=%d comm=%s canary=%v path=%q", e.PID, e.StartNS, e.Comm, e.Canary, e.Path)
 			}
 			emit(e)
 
@@ -290,15 +420,24 @@ func Record(opts RecordOptions) error {
 				Source:     formatAddr(ev.Family, ev.Saddr),
 				SourcePort: binary.BigEndian.Uint16(ev.Sport[:]),
 				DestPort:   binary.BigEndian.Uint16(ev.Dport[:]),
+				StartNS:    ev.StartNS,
+				StepName:   stepName,
 			}
 			if opts.Debug {
-				log.Printf("[debug] connect pid=%d comm=%s dest=%s", e.PID, e.Comm, e.Dest)
+				log.Printf("[debug] connect pid=%d start_ns=%d comm=%s dest=%s", e.PID, e.StartNS, e.Comm, e.Dest)
 			}
 			emit(e)
 		}
 	}
 
 	<-doneReader
+	close(stopHeartbeat)
+	<-heartbeatDone
+	if opts.HeartbeatPath != "" {
+		if writeHeartbeat(opts.HeartbeatPath) {
+			heartbeatOK.Store(true)
+		}
+	}
 	close(stopDNS)
 	dnsCount := <-dnsDone
 	close(stopSNI)
@@ -316,6 +455,9 @@ func Record(opts RecordOptions) error {
 		nowNano := time.Now().UnixNano()
 		iter := objs.SendBytes.Iterate()
 		for iter.Next(&k, &sent) {
+			if k.PID == selfPID {
+				continue
+			}
 			counts.send++
 			e := runschema.Event{
 				Kind:      "send",
@@ -334,10 +476,29 @@ func Record(opts RecordOptions) error {
 		}
 	}
 
+	mapOverflows := map[string]uint64{}
 	var ringBufferDrops uint64
 	if objs.DropStats != nil {
-		var key uint32 = 0
-		_ = objs.DropStats.Lookup(&key, &ringBufferDrops)
+		slots := []struct {
+			key  uint32
+			name string
+		}{
+			{0, "ringbuf_drop"},
+			{1, "pending_opens_full"},
+			{2, "connect_socks_full"},
+			{3, "send_socks_full"},
+			{4, "send_bytes_full"},
+		}
+		for _, s := range slots {
+			var val uint64
+			k := s.key
+			if err := objs.DropStats.Lookup(&k, &val); err == nil {
+				mapOverflows[s.name] = val
+				if s.key == 0 {
+					ringBufferDrops = val
+				}
+			}
+		}
 	}
 	var enforceRingBufferDrops uint64
 	if enforce != nil && enforce.objs.EnforceDropStats != nil {
@@ -354,23 +515,31 @@ func Record(opts RecordOptions) error {
 	}
 
 	elapsed := time.Since(startTime)
-	log.Printf("BuildLens agent: finished in %s. Events: %d exec, %d open, %d connect, %d send flows (probe drops: %d, audit drops: %d)",
-		elapsed, counts.exec, counts.open, counts.connect, counts.send, ringBufferDrops, enforceRingBufferDrops)
+	log.Printf("BuildLens agent: finished in %s. Events: %d exec, %d exit, %d open, %d connect, %d send flows (probe drops: %d, audit drops: %d)",
+		elapsed, counts.exec, counts.exit, counts.open, counts.connect, counts.send, ringBufferDrops, enforceRingBufferDrops)
 
 	// Write shutdown marker
-	_ = os.WriteFile(donePath, []byte("done\n"), 0o644)
+	_ = os.WriteFile(donePath, []byte("done\n"), 0o600)
 
 	if opts.StatsOut != "" {
 		cpuTime, _ := ReadProcessCPUTimeMs(os.Getpid())
 		st := AgentStats{
 			RuntimeMS:              elapsed.Milliseconds(),
-			EventsTotal:            int(counts.exec+counts.open+counts.connect+counts.send) + dnsCount + sniCount + enforceCount,
+			EventsTotal:            int(counts.exec+counts.exit+counts.open+counts.connect+counts.send) + dnsCount + sniCount + enforceCount,
 			RingBufferDrops:        ringBufferDrops,
 			EnforceRingBufferDrops: enforceRingBufferDrops,
 			FileSize:               fileSize,
 			AgentCPUTimeMS:         cpuTime,
+			RingbufBytes:           RingbufSizeBytes,
+			MapOverflows:           mapOverflows,
+			ProbesAttached:         probesAttached,
+			LSMBpf:                 lsmBpf,
+			KnownBlindSpots:        knownBlindSpots,
+			KernelVersion:          kernelVersion,
+			HeartbeatVerified:      heartbeatOK.Load(),
 			Counts: map[string]int{
 				"exec":       int(counts.exec),
+				"exit":       int(counts.exit),
 				"open":       int(counts.open),
 				"connect":    int(counts.connect),
 				"send":       int(counts.send),
@@ -380,11 +549,35 @@ func Record(opts RecordOptions) error {
 			},
 		}
 		if b, err := json.MarshalIndent(st, "", "  "); err == nil {
-			_ = os.WriteFile(opts.StatsOut, b, 0o644)
+			_ = os.WriteFile(opts.StatsOut, b, 0o600)
 		}
 	}
 
 	return nil
+}
+
+func readLSMBpf() bool {
+	b, err := os.ReadFile("/sys/kernel/security/lsm")
+	if err != nil {
+		return false
+	}
+	return HasLSMBpf(string(b))
+}
+
+func writeHeartbeat(path string) bool {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	data := []byte(fmt.Sprintf("%d\n", time.Now().UnixNano()))
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return false
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return os.WriteFile(path, data, 0o600) == nil
+	}
+	return true
 }
 
 const afInet6 = 10

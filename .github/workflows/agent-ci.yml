@@ -1,4 +1,5 @@
-# Agent CI: unit tests, Linux eBPF compilation, and live Action integration
+# Agent CI: unit tests, doc/schema version check, Linux kernel matrix build,
+# chaos fail-open verification, live eBPF capture, and optional gauntlet run.
 name: agent-ci
 
 on:
@@ -8,6 +9,9 @@ on:
       - "cmd/**"
       - "action/**"
       - "testdata/**"
+      - "gauntlet/**"
+      - "schema/**"
+      - "SECURITY.md"
       - "action.yml"
       - "go.mod"
       - "go.sum"
@@ -30,22 +34,85 @@ jobs:
       - name: Run unit and corpus regression tests
         run: |
           # cmd/bl-agent imports the Linux eBPF bindings, which are generated
-          # in build-linux-agent. Keep this job free of generated privileged
-          # artifacts; the Linux build job tests the CLI after generation.
-          # pkg/agent and pkg/sarif are covered there and in live integration;
-          # every other pure-Go package runs here.
-          go test -v ./pkg/attribution ./pkg/correlate ./pkg/policy ./pkg/sarif ./pkg/triage
-          go vet ./pkg/attribution ./pkg/correlate ./pkg/policy ./pkg/sarif ./pkg/triage
+          # in build-linux-agent. Every v2 pure-Go package runs here.
+          V2_PKGS="./pkg/attribution ./pkg/correlate ./pkg/policy ./pkg/sarif ./pkg/triage ./pkg/diff ./pkg/leastpriv ./pkg/otel ./pkg/receipt ./pkg/hunt"
+          go test -v $V2_PKGS
+          go vet $V2_PKGS
+
+  doc-version-consistency:
+    name: Schema & Ruleset Version Consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify runschema.RulesetVersion matches 2.0.0 and schemas parse
+        run: |
+          python3 - <<'PY'
+          import json, re, sys
+
+          with open("pkg/runschema/types.go", "r", encoding="utf-8") as fh:
+              types_src = fh.read()
+
+          schema_match = re.search(r'SchemaVersion\s*=\s*"([^"]+)"', types_src)
+          ruleset_match = re.search(r'RulesetVersion\s*=\s*"([^"]+)"', types_src)
+          if not schema_match or not ruleset_match:
+              sys.exit("Could not find SchemaVersion/RulesetVersion in pkg/runschema/types.go")
+
+          schema_ver = schema_match.group(1)
+          ruleset_ver = ruleset_match.group(1)
+          if schema_ver != "2":
+              sys.exit(f"Expected SchemaVersion '2', got '{schema_ver}'")
+          if ruleset_ver != "2.0.0":
+              sys.exit(f"Expected RulesetVersion '2.0.0', got '{ruleset_ver}'")
+
+          with open("schema/manifest-v2.schema.json", "r", encoding="utf-8") as fh:
+              manifest_schema = json.load(fh)
+          with open("schema/digest-v1.schema.json", "r", encoding="utf-8") as fh:
+              digest_schema = json.load(fh)
+
+          props = manifest_schema.get("properties", {})
+          if props.get("schema_version", {}).get("const") != schema_ver:
+              sys.exit("schema/manifest-v2.schema.json schema_version const mismatch")
+          if props.get("ruleset_version", {}).get("const") != ruleset_ver:
+              sys.exit("schema/manifest-v2.schema.json ruleset_version const mismatch")
+          if "properties" not in digest_schema:
+              sys.exit("schema/digest-v1.schema.json missing properties")
+
+          print(f"OK: SchemaVersion={schema_ver}, RulesetVersion={ruleset_ver}")
+          PY
 
   build-linux-agent:
-    name: Linux eBPF Generation & Binary Build
-    runs-on: ubuntu-22.04
+    name: Linux eBPF Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v5
 
       - uses: actions/setup-go@v6
         with:
           go-version: "1.23"
+
+      - name: Kernel & LSM BPF diagnostic (log-only)
+        run: |
+          echo "kernel=$(uname -r)"
+          if [ -e /sys/kernel/btf/vmlinux ]; then
+            echo "btf=present"
+          else
+            echo "btf=missing"
+          fi
+          if [ -r /sys/kernel/security/lsm ]; then
+            LSM_LIST="$(cat /sys/kernel/security/lsm)"
+            echo "lsm=$LSM_LIST"
+            if echo ",$LSM_LIST," | grep -q ",bpf,"; then
+              echo "lsm_bpf=enabled"
+            else
+              echo "lsm_bpf=not_enabled"
+            fi
+          else
+            echo "lsm=unreadable"
+          fi
 
       - name: Install BPF toolchain
         env:
@@ -82,16 +149,157 @@ jobs:
           go build -o bin/bl-agent ./cmd/bl-agent
           cp bin/bl-agent action/bin/linux-amd64/bl-agent
           chmod +x bin/bl-agent action/bin/linux-amd64/bl-agent
+          (cd action/bin/linux-amd64 && sha256sum bl-agent > bl-agent.sha256)
 
       - name: Run Linux agent tests
         run: |
           go test -v ./pkg/agent ./cmd/bl-agent
 
-      - name: Upload prebuilt Linux bl-agent artifact
+      - name: Upload prebuilt Linux bl-agent artifact (${{ matrix.os }})
         uses: actions/upload-artifact@v6
         with:
-          name: linux-bl-agent
-          path: action/bin/linux-amd64/bl-agent
+          name: linux-bl-agent-${{ matrix.os }}
+          path: |
+            action/bin/linux-amd64/bl-agent
+            action/bin/linux-amd64/bl-agent.sha256
+
+  chaos-fail-open:
+    name: Chaos & Fail-Open Lifecycle Verification
+    needs: build-linux-agent
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+
+      - name: Download prebuilt Linux bl-agent
+        uses: actions/download-artifact@v7
+        with:
+          name: linux-bl-agent-ubuntu-22.04
+          path: action/bin/linux-amd64
+
+      - name: (e) Run Action unit tests (main.test.js & post.test.js)
+        run: |
+          node action/main.test.js
+          node action/post.test.js
+
+      - name: (a) Missing .sha256 fails open and marks degraded
+        run: |
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR"' EXIT
+          chmod +x action/bin/linux-amd64/bl-agent
+          cp action/bin/linux-amd64/bl-agent.sha256 "$WORKDIR/bl-agent.sha256.bak"
+          rm -f action/bin/linux-amd64/bl-agent.sha256
+
+          export GITHUB_WORKSPACE="$WORKDIR"
+          export GITHUB_STATE="$WORKDIR/state"
+          export GITHUB_OUTPUT="$WORKDIR/output"
+          export GITHUB_STEP_SUMMARY="$WORKDIR/summary.md"
+          export INPUT_MANIFEST="manifest.json"
+          export INPUT_SARIF="result.sarif"
+          export INPUT_LOCKFILE="package-lock.json"
+          touch "$GITHUB_STATE" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+          node action/main.js
+          while IFS='=' read -r k v; do [ -n "$k" ] && export "STATE_${k}=${v}"; done < "$GITHUB_STATE"
+          node action/post.js
+
+          cp "$WORKDIR/bl-agent.sha256.bak" action/bin/linux-amd64/bl-agent.sha256
+          test -f "$WORKDIR/manifest.json"
+          jq -e '.status == "degraded"' "$WORKDIR/manifest.json" >/dev/null || {
+            echo "Expected degraded manifest when .sha256 is missing, got:"
+            cat "$WORKDIR/manifest.json"
+            exit 1
+          }
+
+      - name: (b) Corrupted binary fails open
+        run: |
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR"' EXIT
+          cp action/bin/linux-amd64/bl-agent "$WORKDIR/bl-agent.bak"
+          printf 'not-a-valid-elf-binary\n' > action/bin/linux-amd64/bl-agent
+          chmod +x action/bin/linux-amd64/bl-agent
+
+          export GITHUB_WORKSPACE="$WORKDIR"
+          export GITHUB_STATE="$WORKDIR/state"
+          export GITHUB_OUTPUT="$WORKDIR/output"
+          export GITHUB_STEP_SUMMARY="$WORKDIR/summary.md"
+          export INPUT_MANIFEST="manifest.json"
+          export INPUT_SARIF="result.sarif"
+          export INPUT_LOCKFILE="package-lock.json"
+          touch "$GITHUB_STATE" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+          node action/main.js
+          while IFS='=' read -r k v; do [ -n "$k" ] && export "STATE_${k}=${v}"; done < "$GITHUB_STATE"
+          node action/post.js
+
+          cp "$WORKDIR/bl-agent.bak" action/bin/linux-amd64/bl-agent
+          chmod +x action/bin/linux-amd64/bl-agent
+          test -f "$WORKDIR/manifest.json"
+          jq -e '.status == "degraded"' "$WORKDIR/manifest.json" >/dev/null || {
+            echo "Expected degraded manifest for corrupted binary, got:"
+            cat "$WORKDIR/manifest.json"
+            exit 1
+          }
+
+      - name: (c) Missing stats file marks degraded
+        run: |
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR"' EXIT
+          touch "$WORKDIR/events.jsonl" "$WORKDIR/output" "$WORKDIR/summary.md"
+
+          env \
+            GITHUB_WORKSPACE="$WORKDIR" \
+            GITHUB_OUTPUT="$WORKDIR/output" \
+            GITHUB_STEP_SUMMARY="$WORKDIR/summary.md" \
+            INPUT_MANIFEST="manifest.json" \
+            INPUT_SARIF="result.sarif" \
+            STATE_ACTION_PATH="$PWD" \
+            STATE_EVENTS_PATH="$WORKDIR/events.jsonl" \
+            STATE_STATS_PATH="$WORKDIR/does-not-exist-stats.json" \
+            STATE_AGENT_BIN="$PWD/action/bin/linux-amd64/bl-agent" \
+            node action/post.js
+
+          jq -e '.status == "degraded" and (.agent_health.degraded_reason | startswith("agent_stats_missing"))' "$WORKDIR/manifest.json" >/dev/null || {
+            echo "Expected degraded manifest for missing stats, got:"
+            cat "$WORKDIR/manifest.json"
+            exit 1
+          }
+
+      - name: (d) kill -9 agent mid-run does not break build and writes degraded manifest
+        run: |
+          WORKDIR="$(mktemp -d)"
+          trap 'rm -rf "$WORKDIR"' EXIT
+          chmod +x action/bin/linux-amd64/bl-agent
+
+          export GITHUB_WORKSPACE="$WORKDIR"
+          export GITHUB_STATE="$WORKDIR/state"
+          export GITHUB_OUTPUT="$WORKDIR/output"
+          export GITHUB_STEP_SUMMARY="$WORKDIR/summary.md"
+          export INPUT_MANIFEST="manifest.json"
+          export INPUT_SARIF="result.sarif"
+          export INPUT_LOCKFILE="package-lock.json"
+          touch "$GITHUB_STATE" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+          node action/main.js
+          while IFS='=' read -r k v; do [ -n "$k" ] && export "STATE_${k}=${v}"; done < "$GITHUB_STATE"
+
+          if [ -n "${STATE_AGENT_PID:-}" ]; then
+            sudo -n kill -9 "$STATE_AGENT_PID" 2>/dev/null || true
+          fi
+          sudo -n pkill -9 -x bl-agent 2>/dev/null || true
+          sleep 0.3
+
+          # Must exit 0 and mark manifest degraded rather than clean or crashing the build.
+          node action/post.js
+          test -f "$WORKDIR/manifest.json"
+          jq -e '.status == "degraded"' "$WORKDIR/manifest.json" >/dev/null || {
+            echo "Expected degraded manifest after kill -9, got:"
+            cat "$WORKDIR/manifest.json"
+            exit 1
+          }
 
   action-integration:
     name: Live eBPF Capture & Action Integration
@@ -111,7 +319,7 @@ jobs:
       - name: Download prebuilt Linux bl-agent
         uses: actions/download-artifact@v7
         with:
-          name: linux-bl-agent
+          name: linux-bl-agent-ubuntu-22.04
           path: action/bin/linux-amd64
 
       - name: Setup binary permissions
@@ -235,6 +443,7 @@ jobs:
 
       - name: Step C — Test Action JavaScript Lifecycle (main.js & post.js)
         run: |
+          node action/main.test.js
           node action/post.test.js
           export INPUT_MANIFEST="action-manifest.json"
           export INPUT_SARIF="action-sarif.sarif"
@@ -262,6 +471,19 @@ jobs:
           grep -q '"status": *"findings"' action-manifest.json || (echo "Action run expected status 'findings'" && exit 1)
           grep -q '"name": *"exfil-demo-pkg"' action-manifest.json || (echo "Action run expected attributed package 'exfil-demo-pkg'" && exit 1)
           echo "Action JavaScript lifecycle (main.js -> post.js) verified!"
+
+      - name: Step D — Adversarial Evasion Gauntlet (informational)
+        continue-on-error: true
+        run: |
+          bash gauntlet/run.sh --agent ./bin/bl-agent --out-dir gauntlet-out
+
+      - name: Upload gauntlet scoreboard artifact
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gauntlet-scoreboard
+          path: gauntlet-out/
+          if-no-files-found: ignore
 
       - name: Clean up listener
         if: always()

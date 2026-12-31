@@ -1,0 +1,3 @@
+{"kind":"exec","ts":4000000000,"pid":401,"ppid":1,"comm":"python3","cwd":"/tmp/pip-install-deadbeef/py_stealer","cmdline":"python3 setup.py egg_info","env_names":["NPM_TOKEN","AWS_SECRET_ACCESS_KEY"]}
+{"kind":"dns","ts":4001000000,"pid":0,"ppid":0,"comm":"","host":"collect.py-stealer.example","dest":"203.0.113.88"}
+{"kind":"connect","ts":4002000000,"pid":401,"ppid":1,"comm":"python3","dest":"203.0.113.88:443"}
