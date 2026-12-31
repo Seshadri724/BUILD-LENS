@@ -113,3 +113,20 @@ Full report: [benchmarks/2026-12-31-cp03-compare-run52949442154.md](benchmarks/2
 | `npm ci` wall time (single run, noisy) | `1,462 ms` | `1,629 ms` | `1,742 ms` *(baseline: `2,096 ms`)* |
 
 Human answer to Q3 above remains intentionally blank until collected from 5 external AppSec/DevSecOps engineers.
+
+## Update — Run #6 (`52958950207`, 2026-12-31, Complete 5-Leg Benchmark)
+
+Full report: [benchmarks/2026-12-31-cp03-compare-run52958950207.md](benchmarks/2026-12-31-cp03-compare-run52958950207.md) (`pivot/v2-local-first` @ `895ba4b`, `ubuntu-22.04` / `6.8.0-1077-azure`, `6/6` jobs green).
+
+| Question an AppSec engineer asks | Harden-Runner (`audit`) | Harden-Runner (`block`, `21s`) | Cimon (`v1` detect) | BuildLens (`895ba4b` observe) |
+| :--- | :--- | :--- | :--- | :--- |
+| Stopped / flagged `httpbin.org`? | No *(Run #5: `Allowed`)* | **Yes (`❌ Blocked`, `unknown`)** | Yes (`node` PID 1997 → `3.221.253.123:443`) | **Yes (`critical` `TAINTED_EGRESS`)** |
+| Which dependency did it? | No | No (`unknown`) | No (`node`) | **`telemetry-helper@2.4.1` (`confirmed`, `postinstall`)** |
+| Did it touch a secret first? | No | No (`ENFORCE_READ_BLOCK=false`) | No (`0` fs events reported) | **Yes: `cp03-app/.env` (`46 ms`, `707 B`)** |
+| Noise on `registry.npmjs.org`? | None | None | **15 unknown TCP events** (`npm ci` PID 1984) | **None** |
+| Caught TLS SNI exfil to allowlisted `api.github.com`? | No | No (`api.github.com` allowlisted) | No (`0` loopback events) | **Yes (`ALLOWLISTED_HOST_EXFIL`, `gauntlet-allowlisted-pkg`, `841 B`, `2 ms`)** |
+| Synthesized sandbox policy JSON? | No | No | No | **Yes** (`allowedDomains: ["registry.npmjs.org"]`) |
+| Blocks unknown egress / known C2? | C2 blocklist | **Yes** + Armour `fmod_ret` | Yes *(not tested)* | No (observe-only) |
+| `npm ci` wall time (single run, noisy) | `1,944 ms` | `1,481 ms` (`rc=0`) | `1,230 ms` | `1,735 ms` *(baseline: `2,104 ms`)* |
+
+Human answer to Q3 above remains intentionally blank until collected from 5 external AppSec/DevSecOps engineers.

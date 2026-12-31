@@ -1,7 +1,7 @@
 # Postmortem 006 — `cp03-compare` `harden-runner-block` Timeout & UX/Redaction Bugs (`52949442154`)
 
 - **Date:** 2026-12-31
-- **Status:** Fixed (pending live `cp03-compare` re-run; `cimon-action` SHA pin deferred pending approval to query Cycode's repo)
+- **Status:** Closed — verified in Run [`52958950207`](https://github.com/Seshadri724/BUILD-LENS/actions/runs/52958950207) (`895ba4b`, 6/6 jobs green); `cimon-action` SHA pin remains a merge-time TODO pending approval to query Cycode's repo.
 - **Severity:** Low–Medium (benchmark completeness & summary UX)
 
 ## What Happened
@@ -35,3 +35,9 @@ During `cp03-compare #5` (`bbcacff`), 5 of 6 jobs succeeded (`build-agent`, `bas
 - [x] Map `GITHUB_ACTION === '__self'` to `GITHUB_JOB || 'buildlens'` in `action/main.js` (`resolveStepName`, unit-tested in `action/main.test.js`).
 - [x] Upgrade `cp03-compare.yml` loopback sim via `spike/fixtures/cp03-sim.sh` to TLS SNI `:443` (`api.github.com`) + `node_modules/gauntlet-allowlisted-pkg` so `ALLOWLISTED_HOST_EXFIL` is exercised identically to gauntlet `02` (with plain HTTP fallback).
 - [ ] Pin `CycodeLabs/cimon-action` to a 40-char commit SHA before merging `pivot/v2-local-first` to `master` *(deferred pending explicit approval to query Cycode's public repo)*.
+
+## Verification (`cp03-compare #6`, Run `52958950207`, `895ba4b`)
+
+- `harden-runner-block` succeeded in **`21s`** (`npm ci`: `1481 ms`, `rc=0`, `httpbin.org` blocked).
+- `buildlens` emitted `ALLOWLISTED_HOST_EXFIL` on `gauntlet-allowlisted-pkg` → `api.github.com` (`127.0.0.1:443`, `841 B`, `2 ms`) with `Step: buildlens`, readable `02_allowlisted_host_exfil.py`, zero `npm uninstall unknown`, and identical summary/annotation paths.
+- Two tiny non-blocking polish items noted in [benchmark](../benchmarks/2026-12-31-cp03-compare-run52958950207.md) (`lifecycle: build` matched repo path `BUILD-LENS`, and `triage.Render` uses a brief fallback for `ALLOWLISTED_HOST_EXFIL`).
